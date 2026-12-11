@@ -73,6 +73,16 @@ exception is Just Cause 2's D3D10 interop, which needs the launch option
 The launcher uses private builtin copies in each prefix (`PROTON_DLL_COPY=*`),
 which take additional prefix disk space.
 
+### Prerequisites
+
+Steam installs each game's own redistributables (DirectX, Visual C++, PhysX).
+Proton-ZLUDA does not run winetricks. For Mirror's Edge, Arkham Asylum, Arkham
+City, Arkham Origins and Borderlands 2, ZLUDA needs PTX-capable PhysX: when the
+prefix has PhysX System Software older than 9.14.0702, the launcher installs
+NVIDIA's PhysX System Software 9.23.1019 on first launch. The installer is
+downloaded from NVIDIA, checked against a pinned SHA-256 and cached in
+`~/.cache/proton-zluda/physx`. If setup fails, the game still starts.
+
 Tested games
 ------------
 
@@ -89,7 +99,7 @@ Tested on a Steam Deck. **WIP** marks titles that do not run with GPU PhysX yet.
 | Just Cause 2 | 8190 | Works: Bokeh filter and GPU water |
 | Mafia II | 50130 | Works: APEX High debris |
 | Mirror's Edge | 17410 | Works: cloth, glass, debris |
-| The Bureau: XCOM Declassified | 65930 | **WIP**: exits before CUDA starts |
+| The Bureau: XCOM Declassified | 65930 | **WIP**: runs with CPU PhysX; GPU PhysX not supported |
 
 ### Game notes
 
@@ -100,11 +110,12 @@ Tested on a Steam Deck. **WIP** marks titles that do not run with GPU PhysX yet.
 - [dxvk-nvapi 2][nvapi-v2]: PhysXDevice 2.8.4 asks for the legacy V2 compute
   topology, including through the private entry point `0x36e39e6b`; both are
   answered.
-- Title setup: WoW64 mode, plus `d3dx9`, `d3dcompiler_43` and `physx` installed
-  on first launch.
+- Title setup: WoW64 mode, plus the PhysX System Software (see
+  [Prerequisites](#prerequisites)).
 
 **Batman: Arkham City**
-- Needs the PhysX System Software. The launcher has mouse-only buttons.
+- Title setup: WoW64 mode, plus the PhysX System Software. The launcher has
+  mouse-only buttons.
 
 **Batman: Arkham Origins (WIP)**
 - The PhysX and APEX modules load from the system PhysX runtime.
@@ -126,7 +137,6 @@ Tested on a Steam Deck. **WIP** marks titles that do not run with GPU PhysX yet.
 - [dxvk-nvapi 1][nvapi-allow]: `NvAPI_GPU_CudaEnumComputeCapableGpus` honours
   `DXVK_NVAPI_ALLOW_OTHER_DRIVERS`. Without it, PhysXDevice64 greys out the
   in-game PhysX option.
-- Title setup: `physx` on first launch.
 - D3D11 interop is off by default; see [D3D interop findings](#d3d-interop-findings).
 
 **Borderlands 2**
@@ -134,7 +144,7 @@ Tested on a Steam Deck. **WIP** marks titles that do not run with GPU PhysX yet.
   shared-memory configuration hints. `cuCtxSetCacheConfig` returned "not
   supported" and PhysX stopped after about 260 kernels at High. The hints are
   now accepted as no-ops.
-- Title setup: WoW64 mode, `physx` on first launch. `Launcher.exe` is replaced
+- Title setup: WoW64 mode, the PhysX System Software and no esync. `Launcher.exe` is replaced
   with `Borderlands2.exe` and `-NoSplash` is added, so the game starts directly.
 
 **FluidMark**
@@ -166,17 +176,17 @@ Tested on a Steam Deck. **WIP** marks titles that do not run with GPU PhysX yet.
   lsteamclient. In WoW64 mode the redirect skipped restoring the 32-bit `%fs`
   selector, and the game crashed on its first TEB access. The patch restores the
   thread state.
-- Title setup: WoW64 mode, `d3dx9` on first launch.
+- Title setup: WoW64 mode.
 
 **Mirror's Edge**
-- Title setup: WoW64 mode, plus `d3dx9`, `d3dcompiler_43` and `physx` on first
-  launch. The PhysX DLLs bundled with the game are moved aside so the installed
-  PhysX runtime is used.
+- Title setup: WoW64 mode, plus the PhysX System Software. The PhysX DLLs
+  bundled with the game are moved aside so the installed PhysX runtime is used.
 
 **The Bureau: XCOM Declassified (WIP)**
-- The game exits before any CUDA call. This also happens with stock Proton.
-- If it exits at start-up under every Proton version, run "Verify integrity of
-  game files" first: a damaged CEG executable was found that way once.
+- Runs in Valve's default classic 32-bit mode with ZLUDA off, and reaches the
+  campaign menu. In WoW64 mode with ZLUDA on, it exits before the menu.
+- Its bundled PhysX 2.8.4.8 and APEX GPU kernels are NVIDIA machine code
+  without PTX, which ZLUDA cannot translate, so PhysX runs on the CPU.
 
 **All games**
 - [ZLUDA][zluda-runtime]: runtime-owned primary contexts keep their flags and
