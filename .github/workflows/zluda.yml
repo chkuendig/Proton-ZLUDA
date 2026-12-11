@@ -38,6 +38,25 @@ jobs:
           bash -n make/zluda-build.sh
           python3 tests/zluda/test_policy.py
           python3 tests/zluda/test_patches.py
+          python3 -B .github/test_piper_downloads.py
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: piper-cache
+        with:
+          path: /work/piper-downloads
+          key: piper-downloads-v1-${{ hashFiles('.github/piper-downloads.json') }}
+      - name: Prefetch and verify Piper ExternalProject archives
+        id: piper-prefetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -B .github/piper-downloads.py prepare /work/piper-downloads piper 2>&1 | tee /work/piper-prefetch.log
+      - name: Save verified Piper download cache
+        if: steps.piper-prefetch.outcome == 'success' && steps.piper-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /work/piper-downloads
+          key: piper-downloads-v1-${{ hashFiles('.github/piper-downloads.json') }}
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: cache
         with:
@@ -45,7 +64,7 @@ jobs:
             /work/ccache
             /work/cargo/registry/cache
             /work/cargo/registry/index
-          key: zluda-make-v1-${{ hashFiles('make/zluda-deps.json') }}-${{ github.run_id }}
+          key: zluda-make-v1-${{ hashFiles('make/zluda-deps.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             zluda-make-v1-${{ hashFiles('make/zluda-deps.json') }}-
             zluda-make-v1-
@@ -71,7 +90,7 @@ jobs:
               ccache --max-size=4G
               # Valve base commit time; component epochs are pinned in rules-zluda.mk.
               args=(-f "$1/Makefile.in" SRCDIR="$1" CONTAINER=1 BUILD_NAME="$TOOL_NAME" INTERNAL_TOOL_NAME="$TOOL_NAME" SOURCE_DATE_EPOCH=1791559305 BASE_SOURCE_DATE_EPOCH=1791559305 -j3)
-              make "${args[@]}" zluda
+              ZLUDA_RUN_PTX_TESTS=1 make "${args[@]}" zluda
               sha256sum dist/files/lib64/libcuda.so.1
               rm -rf obj-zluda/target
               df -h .
@@ -80,6 +99,17 @@ jobs:
               make "${args[@]}" redist
               xvfb-run -a make "${args[@]}" zluda-smoke
             ' bash "$GITHUB_WORKSPACE" 2>&1 | tee /work/build.log
+      - name: Run bridge native unit tests
+        run: |
+          set -euo pipefail
+          docker run --rm --memory=6g --cpus=3 \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v /work:/work -w /work/build \
+            -e CARGO_HOME "$SDK" bash -euo pipefail -c '
+              env PATH="/work/build/zluda-deps/rust/bin:$PATH" \
+                ZLUDA_WINE_BACKEND_SOURCE="$1/zluda" ZLUDA_WINE_DECLARATIONS_ONLY=1 \
+                CARGO_TARGET_DIR=/work/build/bridge-native-tests \
+                cargo test --locked --offline -j3 --lib --manifest-path "$1/zluda-wine/wine/zluda_wine/Cargo.toml" -- --test-threads=1
+            ' bash "$GITHUB_WORKSPACE" 2>&1 | tee /work/bridge-native-tests.log
       - name: Smoke installed Proton Session and launcher
         run: |
           set -euo pipefail
@@ -114,6 +144,8 @@ jobs:
           path: |
             /work/build.log
             /work/launcher-smoke.log
+            /work/bridge-native-tests.log
+            /work/piper-prefetch.log
             /work/build/launcher-smoke.json
             /work/build/obj-zluda-wine/artifacts/SHA256SUMS
           retention-days: 14
