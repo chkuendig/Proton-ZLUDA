@@ -11,10 +11,10 @@ Fork components:
   [legacy PTX series][zluda-legacy].
 - [ROCm LLVM][llvm-smem]: the LLVM ZLUDA compiles with, plus one AMDGPU fix.
 - [zluda-wine][zluda-wine]: the Wine `nvcuda` bridge for 32-bit and 64-bit games.
-- Three patches applied at build time:
+- Patches applied at build time:
   - [Wine `ntdll`][wine-steamclient];
-  - [dxvk-nvapi 1][nvapi-allow];
-  - [dxvk-nvapi 2][nvapi-v2].
+  - [dxvk-nvapi][nvapi-patches]: seven patches that report CUDA compute GPUs
+    found through `nvcuda`, including the legacy topology queries.
 
 Everything else is Valve's Proton (base `bc896217`).
 
@@ -30,8 +30,10 @@ Everything else is Valve's Proton (base `bc896217`).
 [zluda-wine-dataex]: https://github.com/chkuendig/zluda-wine/commit/e35df245
 [zluda-wine-interop]: https://github.com/chkuendig/zluda-wine/commit/ba87c199
 [wine-steamclient]: patches/wine/0001-ntdll-restore-thread-state-after-steamclient-fault.patch
-[nvapi-allow]: patches/dxvk-nvapi/0001-zluda-physx-honor-DXVK_NVAPI_ALLOW_OTHER_DRIVERS-in-.patch
-[nvapi-v2]: patches/dxvk-nvapi/0002-Handle-the-legacy-PhysX-compute-topology-V2-query-Ar.patch
+[nvapi-patches]: patches/dxvk-nvapi/
+[nvapi-discover]: patches/dxvk-nvapi/0002-nvapi-Discover-CUDA-compute-GPUs-through-nvcuda.patch
+[nvapi-v2]: patches/dxvk-nvapi/0003-nvapi-gpu-Allow-CUDA-topology-V2-for-GPUs-confirmed-.patch
+[nvapi-entry]: patches/dxvk-nvapi/0004-nvapi-Add-undocumented-CUDA-topology-entry-point-0x3.patch
 
 Install
 -------
@@ -42,7 +44,7 @@ into Steam's `compatibilitytools.d`:
 ```sh
 # Steam Deck and native Steam
 mkdir -p ~/.steam/root/compatibilitytools.d
-tar -xzf Proton-ZLUDA-*.tar.gz -C ~/.steam/root/compatibilitytools.d/
+tar -xzf Proton-ZLUDA-<commit>.tar.gz -C ~/.steam/root/compatibilitytools.d/
 # Flatpak Steam: ~/.var/app/com.valvesoftware.Steam/data/Steam/compatibilitytools.d/
 ```
 
@@ -65,8 +67,9 @@ Usage
 For the configured titles below, CUDA translation
 turns on by default on systems with an AMD GPU and no NVIDIA GPU. `PROTON_ENABLE_ZLUDA=1` forces it on and `0` turns it off;
 explicit settings always win. With ZLUDA on, Proton enables NVAPI with
-`DXVK_NVAPI_ALLOW_OTHER_DRIVERS=1`. On the Steam Deck it also sets
-`HSA_OVERRIDE_GFX_VERSION`. The game fixes below apply automatically. The one
+`DXVK_NVAPI_ALLOW_OTHER_DRIVERS=1`. On a Steam Deck whose GPU reports the
+expected `gfx1033` target it also sets `HSA_OVERRIDE_GFX_VERSION`, unless you
+set it yourself. The game fixes below apply automatically. The one
 exception is Just Cause 2's D3D10 interop, which needs the launch option
 `ZLUDA_WINE_INTEROP=1 %command%`.
 
@@ -77,11 +80,13 @@ which take additional prefix disk space.
 
 Steam installs each game's own redistributables (DirectX, Visual C++, PhysX).
 Proton-ZLUDA does not run winetricks. For Mirror's Edge, Arkham Asylum, Arkham
-City, Arkham Origins and Borderlands 2, ZLUDA needs PTX-capable PhysX: when the
-prefix has PhysX System Software older than 9.14.0702, the launcher installs
-NVIDIA's PhysX System Software 9.23.1019 on first launch. The installer is
-downloaded from NVIDIA, checked against a pinned SHA-256 and cached in
-`~/.cache/proton-zluda/physx`. If setup fails, the game still starts.
+City, Arkham Origins and Borderlands 2, ZLUDA needs PTX-capable PhysX. When
+ZLUDA is on and the prefix has no PhysX System Software or one older than
+9.14.0702, the launcher installs NVIDIA's PhysX System Software 9.23.1019 before
+the game starts. The installer is downloaded from NVIDIA, checked against a
+pinned SHA-256 and cached in `$XDG_CACHE_HOME/proton-zluda/physx` (default
+`~/.cache`). If the download or installation fails, the error is logged, the
+game starts anyway and the next launch tries again.
 
 Tested games
 ------------
@@ -92,7 +97,7 @@ Tested on a Steam Deck. **WIP** marks titles that do not run with GPU PhysX yet.
 |---|---|---|
 | Batman: Arkham Asylum | 35140 | Works: cloth banners, smoke |
 | Batman: Arkham City | 200260 | Works: GPU PhysX in game |
-| Batman: Arkham Origins | 209000 | **WIP**: menu and cinematic, no GPU PhysX yet |
+| Batman: Arkham Origins | 209000 | **WIP**: menu and cinematic; GPU PhysX in gameplay not yet tested |
 | Batman: Arkham Knight | 208650 | Works: smoke, paper, debris |
 | Borderlands 2 | 49520 | Works: PhysX High fluids |
 | FluidMark (PhysX benchmark) | – | Works: GPU fluid simulation |
@@ -107,9 +112,9 @@ Tested on a Steam Deck. **WIP** marks titles that do not run with GPU PhysX yet.
 - [ROCm LLVM][llvm-smem]: cloth exploded because AMDGPU scalar memory loads
   were emitted with an unaligned SGPR offset in PhysX's
   `KernelDeformableUberCollision`.
-- [dxvk-nvapi 2][nvapi-v2]: PhysXDevice 2.8.4 asks for the legacy V2 compute
-  topology, including through the private entry point `0x36e39e6b`; both are
-  answered.
+- [dxvk-nvapi][nvapi-v2]: PhysXDevice 2.8.4 asks for the legacy V2 compute
+  topology, including through the [private entry point `0x36e39e6b`][nvapi-entry];
+  both are answered.
 - Title setup: WoW64 mode, plus the PhysX System Software (see
   [Prerequisites](#prerequisites)).
 
@@ -119,8 +124,9 @@ Tested on a Steam Deck. **WIP** marks titles that do not run with GPU PhysX yet.
 
 **Batman: Arkham Origins (WIP)**
 - The PhysX and APEX modules load from the system PhysX runtime.
-- GPU PhysX needs 32-bit `cuModuleLoadDataEx` with JIT options
-  ([zluda-wine][zluda-wine-dataex]), which is still being tested.
+- The 32-bit bridge forwards `cuModuleLoadDataEx` with JIT options
+  ([zluda-wine][zluda-wine-dataex]). PhysX 3 creates its GPU context only in
+  gameplay, and no gameplay run has been tested yet.
 
 **Batman: Arkham Knight**
 - [ZLUDA][zluda-runtime]: a generic PTX pass inserts barriers for shared-memory
@@ -134,8 +140,8 @@ Tested on a Steam Deck. **WIP** marks titles that do not run with GPU PhysX yet.
 - [ZLUDA][zluda-runtime]: HIP's legacy `hipTexRefSetArray` overwrote half-float
   array views with UINT16, which broke the smoke; the format is now overridden
   explicitly.
-- [dxvk-nvapi 1][nvapi-allow]: `NvAPI_GPU_CudaEnumComputeCapableGpus` honours
-  `DXVK_NVAPI_ALLOW_OTHER_DRIVERS`. Without it, PhysXDevice64 greys out the
+- [dxvk-nvapi][nvapi-discover]: `NvAPI_GPU_CudaEnumComputeCapableGpus` reports
+  the GPUs that `nvcuda` enumerates. Without it, PhysXDevice64 greys out the
   in-game PhysX option.
 - D3D11 interop is off by default; see [D3D interop findings](#d3d-interop-findings).
 
@@ -144,7 +150,7 @@ Tested on a Steam Deck. **WIP** marks titles that do not run with GPU PhysX yet.
   shared-memory configuration hints. `cuCtxSetCacheConfig` returned "not
   supported" and PhysX stopped after about 260 kernels at High. The hints are
   now accepted as no-ops.
-- Title setup: WoW64 mode, the PhysX System Software and no esync. `Launcher.exe` is replaced
+- Title setup: WoW64 mode, plus the PhysX System Software. `Launcher.exe` is replaced
   with `Borderlands2.exe` and `-NoSplash` is added, so the game starts directly.
 
 **FluidMark**
@@ -179,8 +185,10 @@ Tested on a Steam Deck. **WIP** marks titles that do not run with GPU PhysX yet.
 - Title setup: WoW64 mode.
 
 **Mirror's Edge**
-- Title setup: WoW64 mode, plus the PhysX System Software. The PhysX DLLs
-  bundled with the game are moved aside so the installed PhysX runtime is used.
+- Title setup: WoW64 mode, plus the PhysX System Software. Once the system
+  PhysX core is installed, the PhysX DLLs bundled with the game are moved aside
+  (as `.bak`) so the installed runtime is used. Without the system core, the
+  bundled DLLs stay in place or are restored.
 
 **The Bureau: XCOM Declassified (WIP)**
 - Runs in Valve's default classic 32-bit mode with ZLUDA off, and reaches the
