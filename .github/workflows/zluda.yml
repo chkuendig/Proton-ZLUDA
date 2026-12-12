@@ -33,6 +33,12 @@ jobs:
       - name: Checkout pinned public components
         run: |
           git submodule update --init --recursive --depth=1 --filter=blob:none --jobs=3
+          test "$(git -C wine rev-parse HEAD)" = e60892cc2398b0a83c332a2078c7b85e47bdb42b
+          printf '%s  %s\n' 6a8f2255465742e4a74d172144c8b11e6fad1bc32b529afef363798bac840097 patches/wine/0002-q10-bokeh-dma-buf.patch | sha256sum -c -
+          test "$(git -C dxvk rev-parse HEAD)" = a6764047e587178283fcde4073ae6e1410af594f
+          printf '%s  %s\n' ff4545a83fb4345847aa61b1c354345fe0bdec5aaa21e1d532b43467ac746e97 patches/dxvk/0001-q10-bokeh-staging.patch | sha256sum -c -
+          test "$(git -C zluda-wine rev-parse HEAD)" = 3b8b7273c8f7a0300c75d6a95ef784e8d1f5e1c2
+          printf '%s  %s\n' 967b72f4d9d394ebef493bd5f148a5025c0639de139c13bf505653d52b04350a patches/zluda-wine/0001-q10-bokeh-texture.patch | sha256sum -c -
           git -C zluda lfs pull --include='llvm_zluda/src/device-libs/ockl.bc,ptx/lib/*.bc'
           python3 -m compileall -q make/zluda.py make/zluda-wine-sdk.py tests/zluda proton default_pfx.py
           bash -n make/zluda-build.sh
@@ -108,7 +114,7 @@ jobs:
               env PATH="/work/build/zluda-deps/rust/bin:$PATH" \
                 ZLUDA_WINE_BACKEND_SOURCE="$1/zluda" ZLUDA_WINE_DECLARATIONS_ONLY=1 \
                 CARGO_TARGET_DIR=/work/build/bridge-native-tests \
-                cargo test --locked --offline -j3 --lib --manifest-path "$1/zluda-wine/wine/zluda_wine/Cargo.toml" -- --test-threads=1
+                cargo test --locked --offline -j3 --lib --manifest-path /work/build/src-zluda-wine/wine/zluda_wine/Cargo.toml -- --test-threads=1
             ' bash "$GITHUB_WORKSPACE" 2>&1 | tee /work/bridge-native-tests.log
       - name: Smoke installed Proton Session and launcher
         run: |
