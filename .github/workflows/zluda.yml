@@ -38,7 +38,7 @@ jobs:
           test "$(git -C dxvk rev-parse HEAD)" = a6764047e587178283fcde4073ae6e1410af594f
           printf '%s  %s\n' ff4545a83fb4345847aa61b1c354345fe0bdec5aaa21e1d532b43467ac746e97 patches/dxvk/0001-q10-bokeh-staging.patch | sha256sum -c -
           test "$(git -C zluda-wine rev-parse HEAD)" = 3b8b7273c8f7a0300c75d6a95ef784e8d1f5e1c2
-          printf '%s  %s\n' 967b72f4d9d394ebef493bd5f148a5025c0639de139c13bf505653d52b04350a patches/zluda-wine/0001-q10-bokeh-texture.patch | sha256sum -c -
+          printf '%s  %s\n' 6d8f0c8efa4c1648d035205dfb0e2226c81127769499b08b2206d5ec75fff16b patches/zluda-wine/0001-q10-bokeh-texture.patch | sha256sum -c -
           git -C zluda lfs pull --include='llvm_zluda/src/device-libs/ockl.bc,ptx/lib/*.bc'
           python3 -m compileall -q make/zluda.py make/zluda-wine-sdk.py tests/zluda proton default_pfx.py
           bash -n make/zluda-build.sh

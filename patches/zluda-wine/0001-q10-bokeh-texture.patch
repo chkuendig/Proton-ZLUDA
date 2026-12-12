@@ -10,6 +10,19 @@ index cc9809a..2433945 100644
 +68	C32_BOKEH_COMPARE
 +69	C32_BOKEH_RETURN
 +70	C32_BOKEH_CLOSE
+diff --git a/wine/zluda_wine/generate_wow64.rs b/wine/zluda_wine/generate_wow64.rs
+index 860f145..0920438 100644
+--- a/wine/zluda_wine/generate_wow64.rs
++++ b/wine/zluda_wine/generate_wow64.rs
+@@ -10,7 +10,7 @@ pub fn generate(here:&Path,out:&Path,root:&Path)->String {
+     let operations=fs::read_to_string(here.join("api/wow64-opcodes.tsv")).unwrap();
+     let required=fs::read_to_string(here.join("api/wow64-required.txt")).unwrap();
+     let ops:Vec<_>=operations.lines().filter(|s|!s.starts_with('#')).map(|s|{let (n,k)=s.split_once('\t').unwrap();let n:u32=n.parse().unwrap();let k=format_ident!("{k}");quote!(pub const #k:u32=#n;)}).collect();
+-    assert_eq!(ops.len(),67); // 66 active operations and reserved ID 59.
++    assert_eq!(ops.len(),71); // 70 active operations and reserved ID 59.
+     let symbols:Vec<_>=required.lines().filter(|s|!s.starts_with('#')).map(|n|syn::LitByteStr::new(format!("{n}\0").as_bytes(),format_ident!("_symbol").span())).collect();
+     assert_eq!(symbols.len(),61);
+     fs::write(out.join("wow64_contract.rs"),quote!(#(#ops)* pub const REQUIRED:&[&[u8]]=&[#(#symbols),*];).to_string()).unwrap();
 diff --git a/wine/zluda_wine/src/wow64_d3d10.rs b/wine/zluda_wine/src/wow64_d3d10.rs
 index 77bcd85..14944e6 100644
 --- a/wine/zluda_wine/src/wow64_d3d10.rs
@@ -286,7 +299,7 @@ index 02b6a1d..bad16b2 100644
          let x = a.map(u64::from);
          match op {
 diff --git a/wine/zluda_wine/tests/pe32_luid_probe.rs b/wine/zluda_wine/tests/pe32_luid_probe.rs
-index e3891a8..46bbe91 100644
+index e3891a8..9723153 100644
 --- a/wine/zluda_wine/tests/pe32_luid_probe.rs
 +++ b/wine/zluda_wine/tests/pe32_luid_probe.rs
 @@ -72,7 +72,7 @@ unsafe fn invoke(out:*mut i8,node:*mut u32,device:i32)->i32 {
@@ -298,6 +311,18 @@ index e3891a8..46bbe91 100644
      std::env::set_var("PROTON_ENABLE_ZLUDA","1");
      // The trace opens on the first traced export; this is a Windows path, so
      // the frontend uses CreateFileA rather than Wine's Unix-path conversion.
+@@ -98,9 +98,9 @@ fn main(){unsafe{
+     assert_eq!(value,0x12345678);
+     SERVER_VERSION.store(VERSION,Ordering::Relaxed);
+     for opcode in [C32_DEVICE_ATTR,C32_RESERVED_59] {
+-        for version in [3,4,5,6,7] {
++        for version in [3,4,5,6,7,8] {
+             let mut old=Call32::new(opcode,&[0xdeadbeef,50,0]);old.version=version;
+-            assert!(!old.valid(),"v8 receiver must reject an old packet");
++            assert!(!old.valid(),"v9 receiver must reject an old packet");
+             assert_eq!(zluda_wine_call((&mut old as *mut Call32).cast()),0xc000000du32 as i32);
+             assert_eq!(old.result,801);
+         }
 diff --git a/wine/zluda_wine/src/wow64_bokeh.rs b/wine/zluda_wine/src/wow64_bokeh.rs
 new file mode 100644
 index 0000000..37aa6c3
