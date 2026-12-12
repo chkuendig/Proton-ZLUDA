@@ -39,6 +39,7 @@ jobs:
           python3 tests/zluda/test_policy.py
           python3 tests/zluda/test_patches.py
           python3 -B .github/test_piper_downloads.py
+          python3 -B .github/q24-coherent-provenance.py
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: piper-cache
         with:
@@ -119,6 +120,16 @@ jobs:
               xvfb-run -a make -f "$1/Makefile.in" SRCDIR="$1" CONTAINER=1 SOURCE_DATE_EPOCH=1791559305 BASE_SOURCE_DATE_EPOCH=1791559305 -j3 zluda-launcher-smoke
               tar -czf "/work/$TOOL_NAME.tar.gz" --transform "s,^\.,$TOOL_NAME,S" -C redist .
             ' bash "$GITHUB_WORKSPACE" 2>&1 | tee /work/launcher-smoke.log
+      - name: Verify and retain coherent runtime provenance
+        run: |
+          python3 -B .github/q24-coherent-provenance.py /work/build "/work/$TOOL_NAME.tar.gz" /work/Q24-COHERENT.json
+      - name: Upload coherent runtime provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: q24-coherent-provenance
+          path: /work/Q24-COHERENT.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Save compiler and Cargo download cache
         if: always() && steps.cache.outputs.cache-primary-key != ''
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4

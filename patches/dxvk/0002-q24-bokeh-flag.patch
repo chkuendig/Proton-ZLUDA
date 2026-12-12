@@ -1,0 +1,430 @@
+diff --git a/src/d3d11/d3d11_bokeh.h b/src/d3d11/d3d11_bokeh.h
+index c1b721e..13fee84 100644
+--- a/src/d3d11/d3d11_bokeh.h
++++ b/src/d3d11/d3d11_bokeh.h
+@@ -2,6 +2,9 @@
+ 
+ #include "../dxvk/dxvk_device.h"
+ 
++#include <array>
++#include <memory>
++
+ namespace dxvk {
+ 
+   // One dedicated export owned by an opt-in staging texture. The PE bridge
+@@ -12,6 +15,8 @@ namespace dxvk {
+     static constexpr uint32_t Pitch = 2560u;
+     static constexpr uint32_t Bytes = 1024000u;
+     static constexpr uint32_t Extent = 1048576u;
++    static constexpr uint32_t FlagExtent = 65536u;
++    static constexpr uint32_t FlagOffset = 4096u;
+ 
+     explicit D3D11BokehBacking(Rc<DxvkDevice> device)
+     : m_device(std::move(device)) { }
+@@ -20,17 +25,22 @@ namespace dxvk {
+     D3D11BokehBacking& operator=(const D3D11BokehBacking&) = delete;
+ 
+     ~D3D11BokehBacking() {
+-      if (m_foreign || m_failed)
++      if (m_foreign || m_failed) {
++        // Both submissions may still refer to the marker allocation.
++        m_flag.release();
+         return;
++      }
+ 
+       const auto vk = m_device->vkd();
++      if (m_timeline) vk->vkDestroySemaphore(vk->device(), m_timeline, nullptr);
+       if (m_pool) vk->vkDestroyCommandPool(vk->device(), m_pool, nullptr);
+       if (m_fence) vk->vkDestroyFence(vk->device(), m_fence, nullptr);
+       if (m_buffer) vk->vkDestroyBuffer(vk->device(), m_buffer, nullptr);
+       if (m_memory) vk->vkFreeMemory(vk->device(), m_memory, nullptr);
+     }
+ 
+-    VkResult create(VkBufferUsageFlags usage) {
++    VkResult create(VkBufferUsageFlags usage, uint32_t size = Extent) {
++      m_size = size;
+       const auto vk = m_device->vkd();
+       if (!m_device->features().khrExternalMemoryFd ||
+           !m_device->features().extExternalMemoryDmaBuf ||
+@@ -50,7 +60,7 @@ namespace dxvk {
+       VkExternalMemoryBufferCreateInfo external = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
+       external.handleTypes = query.handleType;
+       VkBufferCreateInfo buffer = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &external };
+-      buffer.size = Extent;
++      buffer.size = size;
+       buffer.usage = usage;
+       buffer.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+       auto rc = vk->vkCreateBuffer(vk->device(), &buffer, nullptr, &m_buffer);
+@@ -59,10 +69,11 @@ namespace dxvk {
+ 
+       VkMemoryRequirements needs;
+       vk->vkGetBufferMemoryRequirements(vk->device(), m_buffer, &needs);
+-      if (needs.size != Extent || !needs.alignment || (65536u % needs.alignment))
++      if (needs.size != size || !needs.alignment || (65536u % needs.alignment))
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+-      constexpr VkMemoryPropertyFlags required =
+-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++      const VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
++        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++        (size == FlagExtent ? VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) : 0u);
+       const auto& properties = m_device->adapter()->memoryProperties();
+       uint32_t type = properties.memoryTypeCount;
+       for (uint32_t i = 0; i < properties.memoryTypeCount; ++i) {
+@@ -81,7 +92,7 @@ namespace dxvk {
+       VkExportMemoryAllocateInfo share = { VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &dedicated };
+       share.handleTypes = query.handleType;
+       VkMemoryAllocateInfo allocation = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &share };
+-      allocation.allocationSize = Extent;
++      allocation.allocationSize = size;
+       allocation.memoryTypeIndex = type;
+       rc = vk->vkAllocateMemory(vk->device(), &allocation, nullptr, &m_memory);
+       if (rc != VK_SUCCESS) return rc;
+@@ -127,63 +138,169 @@ namespace dxvk {
+       return vk->vkGetMemoryFdKHR(vk->device(), &info, fd);
+     }
+ 
+-    VkResult transferOwnership(bool release) {
+-      if (m_failed || release == m_foreign)
+-        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-
+-      // The caller can already have queued a DXVK copy to this backing.
+-      // Retain it on every error until the process exits.
+-      m_failed = true;
++    VkResult prepareFlag() {
++      m_flag = std::make_unique<D3D11BokehBacking>(m_device);
++      auto rc = m_flag->create(VK_BUFFER_USAGE_TRANSFER_DST_BIT, FlagExtent);
++      if (rc != VK_SUCCESS)
++        return rc;
+ 
+       const auto vk = m_device->vkd();
+-      const auto queue = m_device->queues().graphics;
+-      VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+-      begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+-      auto rc = vk->vkResetCommandBuffer(m_command, 0);
+-      if (rc != VK_SUCCESS) return rc;
+-      rc = vk->vkBeginCommandBuffer(m_command, &begin);
+-      if (rc != VK_SUCCESS) return rc;
++      VkSemaphoreTypeCreateInfo type = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
++      type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
++      VkSemaphoreCreateInfo info = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type };
++      rc = vk->vkCreateSemaphore(vk->device(), &info, nullptr, &m_timeline);
++      if (rc != VK_SUCCESS)
++        return rc;
+ 
+-      VkBufferMemoryBarrier barrier = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
+-      barrier.srcAccessMask = release ? VK_ACCESS_MEMORY_WRITE_BIT : 0;
+-      barrier.dstAccessMask = release ? 0 : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+-      barrier.srcQueueFamilyIndex = release ? queue.queueFamily : VK_QUEUE_FAMILY_FOREIGN_EXT;
+-      barrier.dstQueueFamilyIndex = release ? VK_QUEUE_FAMILY_FOREIGN_EXT : queue.queueFamily;
+-      barrier.buffer = m_buffer;
+-      barrier.size = Extent;
+-      vk->vkCmdPipelineBarrier(m_command,
+-        release ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+-        release ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+-        0, 0, nullptr, 1, &barrier, 0, nullptr);
+-      rc = vk->vkEndCommandBuffer(m_command);
+-      if (rc != VK_SUCCESS) return rc;
+-      rc = vk->vkResetFences(vk->device(), 1, &m_fence);
+-      if (rc != VK_SUCCESS) return rc;
++      // Initialize before exporting. No consumer may poll uninitialized memory.
++      rc = m_flag->begin();
++      if (rc != VK_SUCCESS)
++        return rc;
++      vk->vkCmdFillBuffer(m_flag->m_command, m_flag->m_buffer, FlagOffset, 4, 0);
++      m_flag->barrier(m_flag->m_command, true);
++      rc = vk->vkEndCommandBuffer(m_flag->m_command);
++      if (rc != VK_SUCCESS)
++        return rc;
+ 
+       VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+       submit.commandBufferCount = 1;
+-      submit.pCommandBuffers = &m_command;
++      submit.pCommandBuffers = &m_flag->m_command;
++      m_failed = true;
++      rc = submitAndWait(&submit, 1, true);
++      if (rc != VK_SUCCESS)
++        return rc;
++      m_failed = false;
++      return VK_SUCCESS;
++    }
+ 
+-      m_device->lockSubmission();
+-      rc = vk->vkQueueSubmit(queue.queueHandle, 1, &submit, m_fence);
+-      m_device->unlockSubmission();
+-      if (rc == VK_SUCCESS)
+-        rc = vk->vkWaitForFences(vk->device(), 1, &m_fence, VK_TRUE, 3000000000ull);
++    VkResult exportFlagFd(int* fd) const {
++      return m_flag ? m_flag->exportFd(fd) : VK_ERROR_INVALID_EXTERNAL_HANDLE;
++    }
++
++    VkResult transferOwnership(bool release, uint32_t epoch) {
++      if (m_failed || release == m_foreign ||
++          (m_flag && (release ? epoch <= m_epoch : epoch != m_epoch)) ||
++          (!m_flag && epoch))
++        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++      // Keep every submitted object alive after uncertain ownership.
++      m_failed = true;
++      const auto vk = m_device->vkd();
++      if (m_flag && !release) {
++        // The retained return fence also proves that the async Vulkan submits
++        // have finished before their command buffers are reset.
++        auto rc = waitFence();
++        if (rc != VK_SUCCESS)
++          return rc;
++      }
++
++      auto rc = begin();
++      if (rc != VK_SUCCESS)
++        return rc;
++      barrier(m_command, release);
++      rc = vk->vkEndCommandBuffer(m_command);
+       if (rc != VK_SUCCESS)
+         return rc;
+ 
++      std::array<VkSubmitInfo, 2> submits{};
++      submits[0].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
++      submits[0].commandBufferCount = 1;
++      submits[0].pCommandBuffers = &m_command;
++      uint32_t count = 1;
++      const uint64_t value = epoch;
++      VkTimelineSemaphoreSubmitInfo signal = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
++      VkTimelineSemaphoreSubmitInfo wait = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
++      const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++      if (release && m_flag) {
++        rc = m_flag->begin();
++        if (rc != VK_SUCCESS)
++          return rc;
++        m_flag->barrier(m_flag->m_command, false);
++        vk->vkCmdFillBuffer(m_flag->m_command, m_flag->m_buffer, FlagOffset, 4, epoch);
++        m_flag->barrier(m_flag->m_command, true);
++        rc = vk->vkEndCommandBuffer(m_flag->m_command);
++        if (rc != VK_SUCCESS)
++          return rc;
++
++        signal.signalSemaphoreValueCount = 1;
++        signal.pSignalSemaphoreValues = &value;
++        submits[0].pNext = &signal;
++        submits[0].signalSemaphoreCount = 1;
++        submits[0].pSignalSemaphores = &m_timeline;
++        wait.waitSemaphoreValueCount = 1;
++        wait.pWaitSemaphoreValues = &value;
++        submits[1].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
++        submits[1].pNext = &wait;
++        submits[1].waitSemaphoreCount = 1;
++        submits[1].pWaitSemaphores = &m_timeline;
++        submits[1].pWaitDstStageMask = &stage;
++        submits[1].commandBufferCount = 1;
++        submits[1].pCommandBuffers = &m_flag->m_command;
++        count = 2;
++      }
++
++      rc = submitAndWait(submits.data(), count, count == 1);
++      if (rc != VK_SUCCESS)
++        return rc;
++      if (release) m_epoch = epoch;
+       m_foreign = release;
+       m_failed = false;
+       return VK_SUCCESS;
+     }
+ 
+   private:
++    VkResult begin() {
++      const auto vk = m_device->vkd();
++      auto rc = vk->vkResetCommandBuffer(m_command, 0);
++      if (rc != VK_SUCCESS)
++        return rc;
++      VkCommandBufferBeginInfo info = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
++      info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++      return vk->vkBeginCommandBuffer(m_command, &info);
++    }
++
++    void barrier(VkCommandBuffer command, bool release) {
++      const auto vk = m_device->vkd();
++      const auto family = m_device->queues().graphics.queueFamily;
++      VkBufferMemoryBarrier info = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
++      info.srcAccessMask = release ? VK_ACCESS_MEMORY_WRITE_BIT : 0;
++      info.dstAccessMask = release ? 0 : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++      info.srcQueueFamilyIndex = release ? family : VK_QUEUE_FAMILY_FOREIGN_EXT;
++      info.dstQueueFamilyIndex = release ? VK_QUEUE_FAMILY_FOREIGN_EXT : family;
++      info.buffer = m_buffer;
++      info.size = m_size;
++      vk->vkCmdPipelineBarrier(command,
++        release ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++        release ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++        0, 0, nullptr, 1, &info, 0, nullptr);
++    }
++
++    VkResult waitFence() {
++      const auto vk = m_device->vkd();
++      return vk->vkWaitForFences(vk->device(), 1, &m_fence, VK_TRUE, 3000000000ull);
++    }
++
++    VkResult submitAndWait(const VkSubmitInfo* submits, uint32_t count, bool wait) {
++      const auto vk = m_device->vkd();
++      auto rc = vk->vkResetFences(vk->device(), 1, &m_fence);
++      if (rc != VK_SUCCESS)
++        return rc;
++      m_device->lockSubmission();
++      rc = vk->vkQueueSubmit(m_device->queues().graphics.queueHandle, count, submits, m_fence);
++      m_device->unlockSubmission();
++      return rc == VK_SUCCESS && wait ? waitFence() : rc;
++    }
++
+     Rc<DxvkDevice> m_device;
+     VkBuffer m_buffer = VK_NULL_HANDLE;
+     VkDeviceMemory m_memory = VK_NULL_HANDLE;
+     VkCommandPool m_pool = VK_NULL_HANDLE;
+     VkCommandBuffer m_command = VK_NULL_HANDLE;
+     VkFence m_fence = VK_NULL_HANDLE;
++    std::unique_ptr<D3D11BokehBacking> m_flag;
++    VkSemaphore m_timeline = VK_NULL_HANDLE;
++    uint32_t m_size = 0;
++    uint32_t m_epoch = 0;
+     bool m_foreign = false;
+     bool m_failed = false;
+   };
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+index 8def97d..84cd2d2 100644
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -267,10 +267,12 @@ namespace dxvk {
+   
+   D3D11CommonTexture::~D3D11CommonTexture() = default;
+ 
+-  HRESULT D3D11CommonTexture::PrepareBokehStage(UINT Pitch, UINT Bytes, int* Fd, UINT* Pci) {
++  HRESULT D3D11CommonTexture::PrepareBokehStage(UINT Pitch, UINT Bytes, int* Fd, UINT* Pci, int* FlagFd) {
+     if (!Fd || !Pci)
+       return E_POINTER;
+     *Fd = -1;
++    if (FlagFd)
++      *FlagFd = -1;
+     *Pci = 0;
+     if (!env::is32BitHostPlatform() || env::getEnvVar("ZLUDA_WINE_BOKEH_SHARE") != "1" ||
+         m_bokeh || m_dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D ||
+@@ -302,8 +304,13 @@ namespace dxvk {
+       wrapped.buffer = candidate->buffer();
+       auto buffer = device->importBuffer(info, wrapped,
+         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+-      if (!buffer || candidate->exportFd(Fd) != VK_SUCCESS || *Fd < 0)
++      if (!buffer || (FlagFd && candidate->prepareFlag() != VK_SUCCESS))
+         return DXGI_ERROR_UNSUPPORTED;
++      if (candidate->exportFd(Fd) != VK_SUCCESS ||
++          (FlagFd && candidate->exportFlagFd(FlagFd) != VK_SUCCESS))
++        return DXGI_ERROR_UNSUPPORTED;
++      if (*Fd < 3 || (FlagFd && *FlagFd < 3))
++        return E_FAIL;
+       m_buffers[0].buffer = std::move(buffer);
+       m_buffers[0].slice = m_buffers[0].buffer->storage();
+       m_bokeh = std::move(candidate);
+@@ -313,14 +320,14 @@ namespace dxvk {
+     }
+   }
+ 
+-  HRESULT D3D11CommonTexture::TransferBokehStage(BOOL Release) {
++  HRESULT D3D11CommonTexture::TransferBokehStage(BOOL Release, UINT Epoch) {
+     if (!m_bokeh)
+       return DXGI_ERROR_UNSUPPORTED;
+     if (Release) {
+       m_device->GetContext()->Flush();
+       m_device->GetContext()->SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
+     }
+-    return m_bokeh->transferOwnership(Release != FALSE) == VK_SUCCESS ? S_OK : E_FAIL;
++    return m_bokeh->transferOwnership(Release != FALSE, Epoch) == VK_SUCCESS ? S_OK : E_FAIL;
+   }
+   
+   
+@@ -1285,6 +1292,18 @@ namespace dxvk {
+     return m_texture->TransferBokehStage(Release);
+   }
+ 
++  HRESULT STDMETHODCALLTYPE D3D11VkInteropSurface::PrepareBokehFlag(UINT Pitch, UINT Bytes,
++      int* PayloadFd, int* FlagFd, UINT* Pci) {
++    if (!FlagFd || env::getEnvVar("ZLUDA_WINE_BOKEH_FLAG") != "1" ||
++        env::getEnvVar("SteamAppId") != "8190")
++      return E_INVALIDARG;
++    return m_texture->PrepareBokehStage(Pitch, Bytes, PayloadFd, Pci, FlagFd);
++  }
++
++  HRESULT STDMETHODCALLTYPE D3D11VkInteropSurface::TransferBokehFlag(BOOL Release, UINT Epoch) {
++    return m_texture->TransferBokehStage(Release, Epoch);
++  }
++
+   HRESULT STDMETHODCALLTYPE D3D11VkInteropSurface::GetVulkanImageInfo(
+           VkImage*              pHandle,
+           VkImageLayout*        pLayout,
+@@ -1575,6 +1594,14 @@ namespace dxvk {
+     if (riid == __uuidof(IDXGIKeyedMutex))
+       return m_resource.GetKeyedMutex(ppvObject);
+     
++    if (riid == __uuidof(IDXGIZludaBokehFlag) &&
++        env::getEnvVar("ZLUDA_WINE_BOKEH_SHARE") == "1" &&
++        env::getEnvVar("ZLUDA_WINE_BOKEH_FLAG") == "1" &&
++        env::getEnvVar("SteamAppId") == "8190") {
++      *ppvObject = ref(static_cast<IDXGIZludaBokehFlag*>(&m_interop));
++      return S_OK;
++    }
++
+     if (riid == __uuidof(IDXGIZludaBokehStage) &&
+         env::getEnvVar("ZLUDA_WINE_BOKEH_SHARE") == "1") {
+       *ppvObject = ref(static_cast<IDXGIZludaBokehStage*>(&m_interop));
+diff --git a/src/d3d11/d3d11_texture.h b/src/d3d11/d3d11_texture.h
+index c4f4564..17c6627 100644
+--- a/src/d3d11/d3d11_texture.h
++++ b/src/d3d11/d3d11_texture.h
+@@ -101,8 +101,8 @@ namespace dxvk {
+     
+     ~D3D11CommonTexture();
+ 
+-    HRESULT PrepareBokehStage(UINT Pitch, UINT Bytes, int* Fd, UINT* Pci);
+-    HRESULT TransferBokehStage(BOOL Release);
++    HRESULT PrepareBokehStage(UINT Pitch, UINT Bytes, int* Fd, UINT* Pci, int* FlagFd = nullptr);
++    HRESULT TransferBokehStage(BOOL Release, UINT Epoch = 0);
+     
+     /**
+      * \brief Retrieves resource interface
+@@ -717,7 +717,7 @@ namespace dxvk {
+    * Provides access to the underlying Vulkan
+    * texture to external Vulkan libraries.
+    */
+-  class D3D11VkInteropSurface : public IDXGIVkInteropSurface, public IDXGIZludaBokehStage {
++  class D3D11VkInteropSurface : public IDXGIVkInteropSurface, public IDXGIZludaBokehStage, public IDXGIZludaBokehFlag {
+     
+   public:
+     
+@@ -745,6 +745,8 @@ namespace dxvk {
+ 
+     HRESULT STDMETHODCALLTYPE PrepareBokehStage(UINT Pitch, UINT Bytes, int* Fd, UINT* Pci) override;
+     HRESULT STDMETHODCALLTYPE TransferBokehStage(BOOL Release) override;
++    HRESULT STDMETHODCALLTYPE PrepareBokehFlag(UINT Pitch, UINT Bytes, int* PayloadFd, int* FlagFd, UINT* Pci) override;
++    HRESULT STDMETHODCALLTYPE TransferBokehFlag(BOOL Release, UINT Epoch) override;
+ 
+   private:
+     
+diff --git a/src/dxgi/dxgi_interfaces.h b/src/dxgi/dxgi_interfaces.h
+index adcfc94..9651a08 100644
+--- a/src/dxgi/dxgi_interfaces.h
++++ b/src/dxgi/dxgi_interfaces.h
+@@ -265,6 +265,14 @@ IDXGIZludaBokehStage : public IUnknown {
+   virtual HRESULT STDMETHODCALLTYPE TransferBokehStage(BOOL Release) = 0;
+ };
+ 
++// Private Bokeh staging ABI v2. The payload and marker FDs transfer to the
++// caller. Publish submits the marker's epoch after releasing the payload.
++MIDL_INTERFACE("ff17e3c2-8381-49ef-8836-8137cf38ada5")
++IDXGIZludaBokehFlag : public IUnknown {
++  virtual HRESULT STDMETHODCALLTYPE PrepareBokehFlag(UINT Pitch, UINT Bytes, int* PayloadFd, int* FlagFd, UINT* Pci) = 0;
++  virtual HRESULT STDMETHODCALLTYPE TransferBokehFlag(BOOL Release, UINT Epoch) = 0;
++};
++
+ MIDL_INTERFACE("5546cf8c-77e7-4341-b05d-8d4d5000e77d")
+ IDXGIVkInteropSurface : public IUnknown {
+   /**
+@@ -481,6 +489,7 @@ __CRT_UUID_DECL(IDXGIVkInteropAdapter,     0x3a6d8f2c,0xb0e8,0x4ab4,0xb4,0xdc,0x
+ __CRT_UUID_DECL(IDXGIVkInteropDevice,      0xe2ef5fa5,0xdc21,0x4af7,0x90,0xc4,0xf6,0x7e,0xf6,0xa0,0x93,0x23);
+ __CRT_UUID_DECL(IDXGIVkInteropDevice1,     0xe2ef5fa5,0xdc21,0x4af7,0x90,0xc4,0xf6,0x7e,0xf6,0xa0,0x93,0x24);
+ __CRT_UUID_DECL(IDXGIZludaBokehStage, 0x222562e1,0x842e,0x48ed,0xa6,0x2c,0x70,0xd6,0x55,0x2b,0x59,0x4d);
++__CRT_UUID_DECL(IDXGIZludaBokehFlag, 0xff17e3c2,0x8381,0x49ef,0x88,0x36,0x81,0x37,0xcf,0x38,0xad,0xa5);
+ __CRT_UUID_DECL(IDXGIVkInteropSurface,     0x5546cf8c,0x77e7,0x4341,0xb0,0x5d,0x8d,0x4d,0x50,0x00,0xe7,0x7d);
+ __CRT_UUID_DECL(IDXGIVkSurfaceFactory,     0x1e7895a1,0x1bc3,0x4f9c,0xa6,0x70,0x29,0x0a,0x4b,0xc9,0x58,0x1a);
+ __CRT_UUID_DECL(IDXGIVkSwapChain,          0xe4a9059e,0xb569,0x46ab,0x8d,0xe7,0x50,0x1b,0xd2,0xbc,0x7f,0x7a);

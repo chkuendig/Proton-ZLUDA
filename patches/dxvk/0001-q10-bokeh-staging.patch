@@ -1,0 +1,475 @@
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+index 19dd03f..8def97d 100644
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -2,6 +2,9 @@
+ #include "d3d11_context_imm.h"
+ #include "d3d11_gdi.h"
+ #include "d3d11_texture.h"
++#include "d3d11_bokeh.h"
++
++#include "../util/util_env.h"
+ 
+ #include "../util/util_shared_res.h"
+ #include "../util/util_win32_compat.h"
+@@ -262,8 +265,62 @@ namespace dxvk {
+   }
+   
+   
+-  D3D11CommonTexture::~D3D11CommonTexture() {
+-    
++  D3D11CommonTexture::~D3D11CommonTexture() = default;
++
++  HRESULT D3D11CommonTexture::PrepareBokehStage(UINT Pitch, UINT Bytes, int* Fd, UINT* Pci) {
++    if (!Fd || !Pci)
++      return E_POINTER;
++    *Fd = -1;
++    *Pci = 0;
++    if (!env::is32BitHostPlatform() || env::getEnvVar("ZLUDA_WINE_BOKEH_SHARE") != "1" ||
++        m_bokeh || m_dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D ||
++        m_desc.Usage != D3D11_USAGE_STAGING || m_desc.Width != 640 || m_desc.Height != 400 ||
++        m_desc.MipLevels != 1 || m_desc.ArraySize != 1 || m_desc.SampleDesc.Count != 1 ||
++        m_desc.BindFlags || m_desc.MiscFlags || m_buffers.size() != 1 ||
++        Pitch != D3D11BokehBacking::Pitch || Bytes != D3D11BokehBacking::Bytes)
++      return E_INVALIDARG;
++
++    const auto layout = GetSubresourceLayout(VK_IMAGE_ASPECT_COLOR_BIT, 0);
++    const auto format = GetPackedFormat();
++    if (layout.Offset || layout.RowPitch != Pitch || layout.Size != Bytes ||
++        (format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_UINT &&
++         format != VK_FORMAT_B8G8R8A8_UNORM && format != VK_FORMAT_B8G8R8A8_SRGB &&
++         format != VK_FORMAT_R8G8B8A8_SRGB))
++      return DXGI_ERROR_UNSUPPORTED;
++
++    auto device = m_device->GetDXVKDevice();
++    auto candidate = std::make_unique<D3D11BokehBacking>(device);
++    if (!candidate->pci(*Pci))
++      return DXGI_ERROR_UNSUPPORTED;
++    // Use the same producer declarations as the ordinary packed staging copy.
++    auto info = m_buffers[0].buffer->info();
++    if (candidate->create(info.usage) != VK_SUCCESS)
++      return DXGI_ERROR_UNSUPPORTED;
++
++    try {
++      DxvkBufferImportInfo wrapped;
++      wrapped.buffer = candidate->buffer();
++      auto buffer = device->importBuffer(info, wrapped,
++        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
++      if (!buffer || candidate->exportFd(Fd) != VK_SUCCESS || *Fd < 0)
++        return DXGI_ERROR_UNSUPPORTED;
++      m_buffers[0].buffer = std::move(buffer);
++      m_buffers[0].slice = m_buffers[0].buffer->storage();
++      m_bokeh = std::move(candidate);
++      return S_OK;
++    } catch (const DxvkError&) {
++      return E_FAIL;
++    }
++  }
++
++  HRESULT D3D11CommonTexture::TransferBokehStage(BOOL Release) {
++    if (!m_bokeh)
++      return DXGI_ERROR_UNSUPPORTED;
++    if (Release) {
++      m_device->GetContext()->Flush();
++      m_device->GetContext()->SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
++    }
++    return m_bokeh->transferOwnership(Release != FALSE) == VK_SUCCESS ? S_OK : E_FAIL;
+   }
+   
+   
+@@ -1220,6 +1277,14 @@ namespace dxvk {
+   }
+   
+   
++  HRESULT STDMETHODCALLTYPE D3D11VkInteropSurface::PrepareBokehStage(UINT Pitch, UINT Bytes, int* Fd, UINT* Pci) {
++    return m_texture->PrepareBokehStage(Pitch, Bytes, Fd, Pci);
++  }
++
++  HRESULT STDMETHODCALLTYPE D3D11VkInteropSurface::TransferBokehStage(BOOL Release) {
++    return m_texture->TransferBokehStage(Release);
++  }
++
+   HRESULT STDMETHODCALLTYPE D3D11VkInteropSurface::GetVulkanImageInfo(
+           VkImage*              pHandle,
+           VkImageLayout*        pLayout,
+@@ -1510,6 +1575,12 @@ namespace dxvk {
+     if (riid == __uuidof(IDXGIKeyedMutex))
+       return m_resource.GetKeyedMutex(ppvObject);
+     
++    if (riid == __uuidof(IDXGIZludaBokehStage) &&
++        env::getEnvVar("ZLUDA_WINE_BOKEH_SHARE") == "1") {
++      *ppvObject = ref(static_cast<IDXGIZludaBokehStage*>(&m_interop));
++      return S_OK;
++    }
++
+     if (riid == __uuidof(IDXGIVkInteropSurface)) {
+       *ppvObject = ref(&m_interop);
+       return S_OK;
+diff --git a/src/d3d11/d3d11_texture.h b/src/d3d11/d3d11_texture.h
+index 589603c..c4f4564 100644
+--- a/src/d3d11/d3d11_texture.h
++++ b/src/d3d11/d3d11_texture.h
+@@ -81,6 +81,8 @@ namespace dxvk {
+    * aims to work around the issue that there are three
+    * different interfaces for basically the same thing.
+    */
++  class D3D11BokehBacking;
++
+   class D3D11CommonTexture {
+     
+   public:
+@@ -98,6 +100,9 @@ namespace dxvk {
+             HANDLE                      hSharedHandle);
+     
+     ~D3D11CommonTexture();
++
++    HRESULT PrepareBokehStage(UINT Pitch, UINT Bytes, int* Fd, UINT* Pci);
++    HRESULT TransferBokehStage(BOOL Release);
+     
+     /**
+      * \brief Retrieves resource interface
+@@ -583,6 +588,7 @@ namespace dxvk {
+     VkFormat                      m_packedFormat;
+     
+     Rc<DxvkImage>                 m_image;
++    std::unique_ptr<D3D11BokehBacking> m_bokeh;
+     small_vector<MappedBuffer, 6> m_buffers;
+     small_vector<MappedInfo, 6>   m_mapInfo;
+ 
+@@ -711,7 +717,7 @@ namespace dxvk {
+    * Provides access to the underlying Vulkan
+    * texture to external Vulkan libraries.
+    */
+-  class D3D11VkInteropSurface : public IDXGIVkInteropSurface {
++  class D3D11VkInteropSurface : public IDXGIVkInteropSurface, public IDXGIZludaBokehStage {
+     
+   public:
+     
+@@ -736,7 +742,10 @@ namespace dxvk {
+             VkImage*              pHandle,
+             VkImageLayout*        pLayout,
+             VkImageCreateInfo*    pInfo);
+-    
++
++    HRESULT STDMETHODCALLTYPE PrepareBokehStage(UINT Pitch, UINT Bytes, int* Fd, UINT* Pci) override;
++    HRESULT STDMETHODCALLTYPE TransferBokehStage(BOOL Release) override;
++
+   private:
+     
+     ID3D11Resource*     m_resource;
+diff --git a/src/dxgi/dxgi_interfaces.h b/src/dxgi/dxgi_interfaces.h
+index 390eee5..adcfc94 100644
+--- a/src/dxgi/dxgi_interfaces.h
++++ b/src/dxgi/dxgi_interfaces.h
+@@ -259,6 +259,12 @@ IDXGIVkMonitorInfo : public IUnknown {
+  * Provides access to the backing resource of a
+  * DXGI surface, which is typically a D3D texture.
+  */
++MIDL_INTERFACE("222562e1-842e-48ed-a62c-70d6552b594d")
++IDXGIZludaBokehStage : public IUnknown {
++  virtual HRESULT STDMETHODCALLTYPE PrepareBokehStage(UINT Pitch, UINT Bytes, int* Fd, UINT* Pci) = 0;
++  virtual HRESULT STDMETHODCALLTYPE TransferBokehStage(BOOL Release) = 0;
++};
++
+ MIDL_INTERFACE("5546cf8c-77e7-4341-b05d-8d4d5000e77d")
+ IDXGIVkInteropSurface : public IUnknown {
+   /**
+@@ -474,6 +480,7 @@ __CRT_UUID_DECL(IDXGIVkInteropFactory1,    0x2a289dbd,0x2d0a,0x4a51,0x89,0xf7,0x
+ __CRT_UUID_DECL(IDXGIVkInteropAdapter,     0x3a6d8f2c,0xb0e8,0x4ab4,0xb4,0xdc,0x4f,0xd2,0x48,0x91,0xbf,0xa5);
+ __CRT_UUID_DECL(IDXGIVkInteropDevice,      0xe2ef5fa5,0xdc21,0x4af7,0x90,0xc4,0xf6,0x7e,0xf6,0xa0,0x93,0x23);
+ __CRT_UUID_DECL(IDXGIVkInteropDevice1,     0xe2ef5fa5,0xdc21,0x4af7,0x90,0xc4,0xf6,0x7e,0xf6,0xa0,0x93,0x24);
++__CRT_UUID_DECL(IDXGIZludaBokehStage, 0x222562e1,0x842e,0x48ed,0xa6,0x2c,0x70,0xd6,0x55,0x2b,0x59,0x4d);
+ __CRT_UUID_DECL(IDXGIVkInteropSurface,     0x5546cf8c,0x77e7,0x4341,0xb0,0x5d,0x8d,0x4d,0x50,0x00,0xe7,0x7d);
+ __CRT_UUID_DECL(IDXGIVkSurfaceFactory,     0x1e7895a1,0x1bc3,0x4f9c,0xa6,0x70,0x29,0x0a,0x4b,0xc9,0x58,0x1a);
+ __CRT_UUID_DECL(IDXGIVkSwapChain,          0xe4a9059e,0xb569,0x46ab,0x8d,0xe7,0x50,0x1b,0xd2,0xbc,0x7f,0x7a);
+diff --git a/src/dxvk/dxvk_device_info.cpp b/src/dxvk/dxvk_device_info.cpp
+index c45e62b..1e37d24 100644
+--- a/src/dxvk/dxvk_device_info.cpp
++++ b/src/dxvk/dxvk_device_info.cpp
+@@ -1,3 +1,4 @@
++#include "../util/util_env.h"
+ #include <algorithm>
+ #include <iomanip>
+ #include <set>
+@@ -43,6 +44,9 @@ namespace dxvk {
+     HANDLE_EXT(extSwapchainMaintenance1);          \
+     HANDLE_EXT(extTransformFeedback);              \
+     HANDLE_EXT(extVertexAttributeDivisor);         \
++    HANDLE_EXT(khrExternalMemoryFd); \
++    HANDLE_EXT(extExternalMemoryDmaBuf); \
++    HANDLE_EXT(extQueueFamilyForeign); \
+     HANDLE_EXT(khrExternalMemoryWin32);            \
+     HANDLE_EXT(khrExternalSemaphoreWin32);         \
+     HANDLE_EXT(khrLoadStoreOpNone);                \
+@@ -768,7 +772,7 @@ namespace dxvk {
+         &m_featuresEnabled.ext.name,                      \
+         require, #name }
+ 
+-    return {{
++    std::vector<FeatureEntry> features {
+       ENABLE_FEATURE(core.features, depthBiasClamp, true),
+       ENABLE_FEATURE(core.features, depthBounds, false),
+       ENABLE_FEATURE(core.features, depthClamp, true),
+@@ -1006,11 +1010,19 @@ namespace dxvk {
+       /* CUDA interop extensions */
+       ENABLE_EXT(nvxBinaryImport, false),
+       ENABLE_EXT(nvxImageViewHandle, false),
+-    }};
++    };
++
++    if (env::is32BitHostPlatform() && env::getEnvVar("ZLUDA_WINE_BOKEH_SHARE") == "1") {
++      features.push_back(ENABLE_EXT(khrExternalMemoryFd, false));
++      features.push_back(ENABLE_EXT(extExternalMemoryDmaBuf, false));
++      features.push_back(ENABLE_EXT(extQueueFamilyForeign, false));
++    }
+ 
+     #undef ENABLE_FEATURE
+     #undef ENABLE_EXT
+     #undef ENABLE_EXT_FEATURE
++
++    return features;
+   }
+ 
+ 
+diff --git a/src/dxvk/dxvk_device_info.h b/src/dxvk/dxvk_device_info.h
+index 32cb90f..7321cbc 100644
+--- a/src/dxvk/dxvk_device_info.h
++++ b/src/dxvk/dxvk_device_info.h
+@@ -83,6 +83,9 @@ namespace dxvk {
+     VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT          extSwapchainMaintenance1        = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT };
+     VkPhysicalDeviceTransformFeedbackFeaturesEXT              extTransformFeedback            = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT };
+     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT         extVertexAttributeDivisor       = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES };
++    VkBool32 khrExternalMemoryFd = VK_FALSE;
++    VkBool32 extExternalMemoryDmaBuf = VK_FALSE;
++    VkBool32 extQueueFamilyForeign = VK_FALSE;
+     VkBool32                                                  khrExternalMemoryWin32          = VK_FALSE;
+     VkBool32                                                  khrExternalSemaphoreWin32       = VK_FALSE;
+     VkBool32                                                  khrLoadStoreOpNone              = VK_FALSE;
+@@ -149,6 +152,9 @@ namespace dxvk {
+     VkExtensionProperties extSwapchainMaintenance1          = vk::makeExtension(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+     VkExtensionProperties extTransformFeedback              = vk::makeExtension(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
+     VkExtensionProperties extVertexAttributeDivisor         = vk::makeExtension(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
++    VkExtensionProperties khrExternalMemoryFd = vk::makeExtension(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
++    VkExtensionProperties extExternalMemoryDmaBuf = vk::makeExtension(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
++    VkExtensionProperties extQueueFamilyForeign = vk::makeExtension(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+     VkExtensionProperties khrExternalMemoryWin32            = vk::makeExtension(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+     VkExtensionProperties khrExternalSemaphoreWin32         = vk::makeExtension(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
+     VkExtensionProperties khrLoadStoreOpNone                = vk::makeExtension(VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME);
+diff --git a/src/vulkan/vulkan_loader.h b/src/vulkan/vulkan_loader.h
+index 7d02632..4b005b0 100644
+--- a/src/vulkan/vulkan_loader.h
++++ b/src/vulkan/vulkan_loader.h
+@@ -101,6 +101,7 @@ namespace dxvk::vk {
+     VULKAN_FN(vkDestroyInstance);
+     VULKAN_FN(vkEnumerateDeviceExtensionProperties);
+     VULKAN_FN(vkEnumeratePhysicalDevices);
++    VULKAN_FN(vkGetPhysicalDeviceExternalBufferProperties);
+     VULKAN_FN(vkGetPhysicalDeviceExternalSemaphoreProperties);
+     VULKAN_FN(vkGetPhysicalDeviceFeatures);
+     VULKAN_FN(vkGetPhysicalDeviceFeatures2);
+@@ -474,6 +475,8 @@ namespace dxvk::vk {
+     VULKAN_FN(vkCmdCuLaunchKernelNVX);
+     #endif
+ 
++    VULKAN_FN(vkGetMemoryFdKHR);
++
+     #ifdef VK_KHR_external_memory_win32
+     VULKAN_FN(vkGetMemoryWin32HandleKHR);
+     VULKAN_FN(vkGetMemoryWin32HandlePropertiesKHR);
+diff --git a/src/d3d11/d3d11_bokeh.h b/src/d3d11/d3d11_bokeh.h
+new file mode 100644
+index 0000000..c1b721e
+--- /dev/null
++++ b/src/d3d11/d3d11_bokeh.h
+@@ -0,0 +1,191 @@
++#pragma once
++
++#include "../dxvk/dxvk_device.h"
++
++namespace dxvk {
++
++  // One dedicated export owned by an opt-in staging texture. The PE bridge
++  // drains CUDA before handing the buffer back. If a device error leaves
++  // ownership uncertain, defer reclamation to process teardown.
++  class D3D11BokehBacking {
++  public:
++    static constexpr uint32_t Pitch = 2560u;
++    static constexpr uint32_t Bytes = 1024000u;
++    static constexpr uint32_t Extent = 1048576u;
++
++    explicit D3D11BokehBacking(Rc<DxvkDevice> device)
++    : m_device(std::move(device)) { }
++
++    D3D11BokehBacking(const D3D11BokehBacking&) = delete;
++    D3D11BokehBacking& operator=(const D3D11BokehBacking&) = delete;
++
++    ~D3D11BokehBacking() {
++      if (m_foreign || m_failed)
++        return;
++
++      const auto vk = m_device->vkd();
++      if (m_pool) vk->vkDestroyCommandPool(vk->device(), m_pool, nullptr);
++      if (m_fence) vk->vkDestroyFence(vk->device(), m_fence, nullptr);
++      if (m_buffer) vk->vkDestroyBuffer(vk->device(), m_buffer, nullptr);
++      if (m_memory) vk->vkFreeMemory(vk->device(), m_memory, nullptr);
++    }
++
++    VkResult create(VkBufferUsageFlags usage) {
++      const auto vk = m_device->vkd();
++      if (!m_device->features().khrExternalMemoryFd ||
++          !m_device->features().extExternalMemoryDmaBuf ||
++          !m_device->features().extQueueFamilyForeign ||
++          !vk->vkGetMemoryFdKHR)
++        return VK_ERROR_FEATURE_NOT_PRESENT;
++
++      VkPhysicalDeviceExternalBufferInfo query = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO };
++      query.usage = usage;
++      query.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      VkExternalBufferProperties support = { VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES };
++      m_device->vki()->vkGetPhysicalDeviceExternalBufferProperties(m_device->adapter()->handle(), &query, &support);
++      if (!(support.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) ||
++          !(support.externalMemoryProperties.compatibleHandleTypes & query.handleType))
++        return VK_ERROR_FEATURE_NOT_PRESENT;
++
++      VkExternalMemoryBufferCreateInfo external = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
++      external.handleTypes = query.handleType;
++      VkBufferCreateInfo buffer = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &external };
++      buffer.size = Extent;
++      buffer.usage = usage;
++      buffer.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++      auto rc = vk->vkCreateBuffer(vk->device(), &buffer, nullptr, &m_buffer);
++      if (rc != VK_SUCCESS)
++        return rc;
++
++      VkMemoryRequirements needs;
++      vk->vkGetBufferMemoryRequirements(vk->device(), m_buffer, &needs);
++      if (needs.size != Extent || !needs.alignment || (65536u % needs.alignment))
++        return VK_ERROR_FEATURE_NOT_PRESENT;
++      constexpr VkMemoryPropertyFlags required =
++        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++      const auto& properties = m_device->adapter()->memoryProperties();
++      uint32_t type = properties.memoryTypeCount;
++      for (uint32_t i = 0; i < properties.memoryTypeCount; ++i) {
++        const auto flags = properties.memoryTypes[i].propertyFlags;
++        if ((needs.memoryTypeBits & (1u << i)) && (flags & required) == required) {
++          type = i;
++          if (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
++            break;
++        }
++      }
++      if (type == properties.memoryTypeCount)
++        return VK_ERROR_FEATURE_NOT_PRESENT;
++
++      VkMemoryDedicatedAllocateInfo dedicated = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
++      dedicated.buffer = m_buffer;
++      VkExportMemoryAllocateInfo share = { VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &dedicated };
++      share.handleTypes = query.handleType;
++      VkMemoryAllocateInfo allocation = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &share };
++      allocation.allocationSize = Extent;
++      allocation.memoryTypeIndex = type;
++      rc = vk->vkAllocateMemory(vk->device(), &allocation, nullptr, &m_memory);
++      if (rc != VK_SUCCESS) return rc;
++      rc = vk->vkBindBufferMemory(vk->device(), m_buffer, m_memory, 0);
++      if (rc != VK_SUCCESS) return rc;
++
++      VkCommandPoolCreateInfo pool = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
++      pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
++      pool.queueFamilyIndex = m_device->queues().graphics.queueFamily;
++      rc = vk->vkCreateCommandPool(vk->device(), &pool, nullptr, &m_pool);
++      if (rc != VK_SUCCESS) return rc;
++      VkCommandBufferAllocateInfo command = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
++      command.commandPool = m_pool;
++      command.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++      command.commandBufferCount = 1;
++      rc = vk->vkAllocateCommandBuffers(vk->device(), &command, &m_command);
++      if (rc != VK_SUCCESS) return rc;
++      VkFenceCreateInfo fence = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
++      return vk->vkCreateFence(vk->device(), &fence, nullptr, &m_fence);
++    }
++
++    bool pci(uint32_t& id) const {
++      VkPhysicalDevicePCIBusInfoPropertiesEXT pci = {
++        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT };
++      VkPhysicalDeviceProperties2 adapter = {
++        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pci };
++      m_device->vki()->vkGetPhysicalDeviceProperties2(m_device->adapter()->handle(), &adapter);
++      if (adapter.properties.vendorID != 0x1002 ||
++          pci.pciDomain > 0xffff || pci.pciBus > 0xff ||
++          pci.pciDevice > 0x1f || pci.pciFunction > 7)
++        return false;
++      id = (pci.pciDomain << 16) | (pci.pciBus << 8) | (pci.pciDevice << 3) | pci.pciFunction;
++      return id != 0;
++    }
++
++    VkBuffer buffer() const { return m_buffer; }
++
++    VkResult exportFd(int* fd) const {
++      const auto vk = m_device->vkd();
++      VkMemoryGetFdInfoKHR info = { VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR };
++      info.memory = m_memory;
++      info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      return vk->vkGetMemoryFdKHR(vk->device(), &info, fd);
++    }
++
++    VkResult transferOwnership(bool release) {
++      if (m_failed || release == m_foreign)
++        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++      // The caller can already have queued a DXVK copy to this backing.
++      // Retain it on every error until the process exits.
++      m_failed = true;
++
++      const auto vk = m_device->vkd();
++      const auto queue = m_device->queues().graphics;
++      VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
++      begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++      auto rc = vk->vkResetCommandBuffer(m_command, 0);
++      if (rc != VK_SUCCESS) return rc;
++      rc = vk->vkBeginCommandBuffer(m_command, &begin);
++      if (rc != VK_SUCCESS) return rc;
++
++      VkBufferMemoryBarrier barrier = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
++      barrier.srcAccessMask = release ? VK_ACCESS_MEMORY_WRITE_BIT : 0;
++      barrier.dstAccessMask = release ? 0 : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++      barrier.srcQueueFamilyIndex = release ? queue.queueFamily : VK_QUEUE_FAMILY_FOREIGN_EXT;
++      barrier.dstQueueFamilyIndex = release ? VK_QUEUE_FAMILY_FOREIGN_EXT : queue.queueFamily;
++      barrier.buffer = m_buffer;
++      barrier.size = Extent;
++      vk->vkCmdPipelineBarrier(m_command,
++        release ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++        release ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++        0, 0, nullptr, 1, &barrier, 0, nullptr);
++      rc = vk->vkEndCommandBuffer(m_command);
++      if (rc != VK_SUCCESS) return rc;
++      rc = vk->vkResetFences(vk->device(), 1, &m_fence);
++      if (rc != VK_SUCCESS) return rc;
++
++      VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
++      submit.commandBufferCount = 1;
++      submit.pCommandBuffers = &m_command;
++
++      m_device->lockSubmission();
++      rc = vk->vkQueueSubmit(queue.queueHandle, 1, &submit, m_fence);
++      m_device->unlockSubmission();
++      if (rc == VK_SUCCESS)
++        rc = vk->vkWaitForFences(vk->device(), 1, &m_fence, VK_TRUE, 3000000000ull);
++      if (rc != VK_SUCCESS)
++        return rc;
++
++      m_foreign = release;
++      m_failed = false;
++      return VK_SUCCESS;
++    }
++
++  private:
++    Rc<DxvkDevice> m_device;
++    VkBuffer m_buffer = VK_NULL_HANDLE;
++    VkDeviceMemory m_memory = VK_NULL_HANDLE;
++    VkCommandPool m_pool = VK_NULL_HANDLE;
++    VkCommandBuffer m_command = VK_NULL_HANDLE;
++    VkFence m_fence = VK_NULL_HANDLE;
++    bool m_foreign = false;
++    bool m_failed = false;
++  };
++
++}

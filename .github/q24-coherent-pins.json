@@ -1,0 +1,58 @@
+{
+  "base": "ad435a51ba7d464598f6b3a0b024556eef5a61f7",
+  "review_manifest_sha256": "e597dc587daa42f2d0a901311c464685f5be26425b0640aa3c423cc4b3577f0a",
+  "checkout": {
+    "wine": "e60892cc2398b0a83c332a2078c7b85e47bdb42b",
+    "dxvk": "a6764047e587178283fcde4073ae6e1410af594f",
+    "zluda": "19d666b08a6e5766e0853613570191f0bad2be8e",
+    "zluda-wine": "a55a9e685cdac73d40c73525bd326bbc28b56faf",
+    "glslang": "df7fec2cfa966919172ee83bfcae6c9c9b3f91b8"
+  },
+  "patches": {
+    "patches/dxvk/0001-q10-bokeh-staging.patch": "ff4545a83fb4345847aa61b1c354345fe0bdec5aaa21e1d532b43467ac746e97",
+    "patches/dxvk/0002-q24-bokeh-flag.patch": "aaabe259479117e2a9c7d5ffcb69924fcdfc05a22f4ea39640070ea31c737f2d",
+    "patches/wine/0001-ntdll-restore-thread-state-after-steamclient-fault.patch": "ca9a74842745695ba7fa40338922cfeafdea9885ac2228f91c41f00cc0073553",
+    "patches/wine/0002-q10-bokeh-dma-buf.patch": "6a8f2255465742e4a74d172144c8b11e6fad1bc32b529afef363798bac840097",
+    "patches/wine/0003-q24-bokeh-flag.patch": "c6f82ae66a1764971dc8a8a19eaa7bd86cb0b1de07e75ea3035b3b966cd83556"
+  },
+  "effective_source": {
+    "src-wine/dlls/win32u/vulkan.c": "4862fa8af6bb2cb7ef4292effb297783b970fb66a21d921da20ee1daf4206748",
+    "src-wine/dlls/winevulkan/make_vulkan": "2c5a9e0e5767e7cd7f316a93aef1eb879dc366fe915963db4bd75f41d7bf60a9",
+    "src-wine/include/wine/vulkan_driver.h": "78a7d3a755e18f6a441c5d09c4a46466642928b4880d98e4e94e4812346688a4",
+    "src-dxvk/src/d3d11/d3d11_bokeh.h": "d8a858c718db0cb67b2c5606fc2615bb812158024273c073855364875127bbab",
+    "src-dxvk/src/d3d11/d3d11_texture.cpp": "896fc15c62f7a33ad0b1127b04e26f420f7319bb4d3b4c5db4c7a9c856335c7f",
+    "src-dxvk/src/d3d11/d3d11_texture.h": "ff4b65f9a5f8cd408f4af52ac434e26ee7d47de588b5b74bade78ab69f5d4465",
+    "src-dxvk/src/dxgi/dxgi_interfaces.h": "b830c92ee5dcb7c7e503a2b40093c628fd39576da764b8d066655fb3a5d02c83",
+    "src-dxvk/src/dxvk/dxvk_device_info.cpp": "739e475d7c8fa0426d9acc2265a9fa1e10a7cb1b1f031b9d7661d8c811f05f63",
+    "src-dxvk/src/dxvk/dxvk_device_info.h": "31777a5a7164a09779ead5f6d806698ee9ef2c3d70bf2ae2e5739d6eec12479d",
+    "src-dxvk/src/vulkan/vulkan_loader.h": "fd853e7862a99d85390cc56def2b2168b77ca15660f5da19c92b579375de0498"
+  },
+  "bridge_tree": "08995c61cd2e5d4c0f93cb8e05babae4077672be",
+  "runtime": [
+    "files/bin/wineserver",
+    "files/lib/wine-cuda/zluda/i386-windows/nvcuda.dll",
+    "files/lib/wine-cuda/zluda/x86_64-unix/nvcuda.so",
+    "files/lib/wine-cuda/zluda/x86_64-windows/nvcuda.dll",
+    "files/lib/wine/dxvk/i386-windows/d3d11.dll",
+    "files/lib/wine/dxvk/i386-windows/dxgi.dll",
+    "files/lib/wine/i386-unix/ntdll.so",
+    "files/lib/wine/i386-unix/win32u.so",
+    "files/lib/wine/i386-unix/winevulkan.so",
+    "files/lib/wine/i386-unix/winex11.so",
+    "files/lib/wine/i386-windows/ntdll.dll",
+    "files/lib/wine/i386-windows/vulkan-1.dll",
+    "files/lib/wine/i386-windows/win32u.dll",
+    "files/lib/wine/i386-windows/winevulkan.dll",
+    "files/lib/wine/i386-windows/winex11.drv",
+    "files/lib/wine/x86_64-unix/ntdll.so",
+    "files/lib/wine/x86_64-unix/win32u.so",
+    "files/lib/wine/x86_64-unix/winevulkan.so",
+    "files/lib/wine/x86_64-unix/winex11.so",
+    "files/lib/wine/x86_64-windows/ntdll.dll",
+    "files/lib/wine/x86_64-windows/vulkan-1.dll",
+    "files/lib/wine/x86_64-windows/win32u.dll",
+    "files/lib/wine/x86_64-windows/winevulkan.dll",
+    "files/lib/wine/x86_64-windows/winex11.drv",
+    "files/lib64/libcuda.so.1"
+  ]
+}
