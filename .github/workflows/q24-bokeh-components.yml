@@ -1,7 +1,7 @@
 name: Build Bokeh marker components
 on:
   push:
-    branches: [ci/jc2-bokeh-marker-components-20261212]
+    branches: [ci/jc2-bokeh-marker-wine-20261212]
 permissions:
   contents: read
 concurrency:
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        component: [wine, dxvk]
+        component: [wine]
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:
