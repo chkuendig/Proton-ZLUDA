@@ -143,4 +143,5 @@ jobs:
             /work/piper-prefetch.log
             /work/build/launcher-smoke.json
             /work/build/obj-zluda-wine/artifacts/SHA256SUMS
+            /work/build/obj-zluda-wine/artifacts/i386-windows/nvcuda.dll
           retention-days: 14
