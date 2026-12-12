@@ -34,6 +34,7 @@ Everything else is Valve's Proton (base `bc896217`).
 [nvapi-discover]: patches/dxvk-nvapi/0002-nvapi-Discover-CUDA-compute-GPUs-through-nvcuda.patch
 [nvapi-v2]: patches/dxvk-nvapi/0003-nvapi-gpu-Allow-CUDA-topology-V2-for-GPUs-confirmed-.patch
 [nvapi-entry]: patches/dxvk-nvapi/0004-nvapi-Add-undocumented-CUDA-topology-entry-point-0x3.patch
+[nvapi-pci]: patches/dxvk-nvapi/0006-nvapi-Match-CUDA-devices-by-PCI-location-instead-of-.patch
 
 Install
 -------
@@ -144,7 +145,7 @@ has not been shown to work yet.
   array views with UINT16, which broke the smoke; the format is now overridden
   explicitly.
 - [dxvk-nvapi][nvapi-discover]: `NvAPI_GPU_CudaEnumComputeCapableGpus` reports
-  the adapters matched to `nvcuda` devices by PCI location. Without it, PhysXDevice64 greys out the
+  the adapters matched to `nvcuda` devices [by PCI location][nvapi-pci]. Without it, PhysXDevice64 greys out the
   in-game PhysX option.
 - D3D11 interop is off by default; see [D3D interop findings](#d3d-interop-findings).
 
