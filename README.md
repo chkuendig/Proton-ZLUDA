@@ -181,12 +181,18 @@ has not been shown to work yet.
   (`cuD3D10GetDevice`, `cuD3D10CtxCreate`, resource registration and mapping).
 - Launch option `ZLUDA_WINE_INTEROP=1 %command%` for the Bokeh filter and GPU
   water; see [D3D interop findings](#d3d-interop-findings).
-- [zluda-wine][zluda-wine-poll]: the D3D10 relay polls for GPU completion for
-  up to 1 ms before it sleeps. With both effects on, the Deck measured 13 %
-  more average FPS, 8 % higher 1 % lows and 6 % more FPS per watt. With GPU
-  water alone, FPS per watt is 10 % lower.
-- `ZLUDA_WINE_INTEROP_TIMING=1` writes per-phase relay timings to the bridge
-  call log. It is off by default.
+- [zluda-wine][zluda-wine-poll]: the 32-bit D3D10 relay checks GPU completion
+  with a Direct3D event query. It spins and yields for up to 1 ms, then sleeps
+  between checks if the query is still pending. In a matched Steam Deck
+  comparison on the earlier `799caed8` tool (ZLUDA `39ef5ce9`), this bridge DLL
+  was tested against the previous relay `7603d1bb`, one measured window per
+  setting. With Bokeh and GPU water on, average FPS rose 13.1 %, the 1 % low
+  7.8 % and FPS per watt of APU package power 6.4 %. With GPU water alone, FPS
+  per watt fell 10.4 %.
+- `ZLUDA_WINE_INTEROP_TIMING=1` enables per-phase D3D10 relay timings. Set
+  `ZLUDA_WINE_CALL_LOG` to a writable path to capture them in the bridge's
+  `<path>.<pid>` call log; they go to stderr if the log is unavailable. Timing
+  is off by default.
 
 **Mafia II**
 - [Wine `ntdll`][wine-steamclient]: CEG titles run with `WINESTEAMNOEXEC=1`, so
