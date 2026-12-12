@@ -172,7 +172,6 @@ has not been shown to work yet.
   - pitched memory bound to legacy texture references;
   - typed globals in 32-bit modules;
   - truncated 16-bit special-register reads;
-  - no Windows-only scalar-cache kernel prelude;
   - removal of functions unreachable from kernels;
   - padded 2D and 1D texture coordinates;
   - the legacy `map_f64_to_f32` target option.
