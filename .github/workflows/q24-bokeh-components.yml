@@ -1,0 +1,61 @@
+name: Build Bokeh marker components
+on:
+  push:
+    branches: [ci/jc2-bokeh-marker-components-20261212]
+permissions:
+  contents: read
+concurrency:
+  group: q24-bokeh-components-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  component:
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [wine, dxvk]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      SDK: registry.gitlab.steamos.cloud/proton/steamrt4/sdk/x86_64@sha256:97526b794ce1a9bed5f891084462260b3a02399569f7438a3a57b5a253001db9
+      GIT_LFS_SKIP_SMUDGE: '1'
+      COMPONENT: ${{ matrix.component }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check out only the component and its build inputs
+        shell: bash
+        run: |
+          if [[ $COMPONENT == wine ]]; then
+            git submodule update --init --recursive --depth=1 --filter=blob:none --jobs=3 wine
+            test "$(git -C wine rev-parse HEAD)" = e60892cc2398b0a83c332a2078c7b85e47bdb42b
+          else
+            git submodule update --init --recursive --depth=1 --filter=blob:none --jobs=3 dxvk glslang
+            test "$(git -C dxvk rev-parse HEAD)" = a6764047e587178283fcde4073ae6e1410af594f
+            test "$(git -C glslang rev-parse HEAD)" = "$(git rev-parse HEAD:glslang)"
+          fi
+      - name: Build and stage the overlay component
+        shell: bash
+        run: |
+          sudo install -d -o "$USER" /work/build /work/output
+          docker pull "$SDK"
+          set -o pipefail
+          docker run --rm --cpus=3 --memory=10g \
+            -e PROTON_TREE="$GITHUB_WORKSPACE" -e COMPONENT -e GITHUB_SHA \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v /work:/work -w /work/build "$SDK" \
+            bash "$GITHUB_WORKSPACE/.github/build-q24-bokeh-component.sh" \
+            2>&1 | tee /work/output/BUILD.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: success()
+        with:
+          name: q24-bokeh-${{ matrix.component }}-${{ github.sha }}
+          path: /work/output/
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: q24-bokeh-build-failure-${{ matrix.component }}
+          path: /work/output/BUILD.log
+          if-no-files-found: ignore
+          retention-days: 14

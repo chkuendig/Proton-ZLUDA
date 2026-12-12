@@ -1,0 +1,32 @@
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 719a1e6..4295e42 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -308,6 +308,17 @@ static BOOL bokeh_export_enabled(void)
+     return flag && !strcmp( flag, "1" );
+ }
+ 
++/* The versioned Bokeh flag interface exports one additional coherent
++ * allocation, restricted to the same opt-in JC2 witness. */
++static BOOL bokeh_export_size_supported( VkDeviceSize size, uint32_t flags )
++{
++    const char *marker = getenv( "ZLUDA_WINE_BOKEH_FLAG" );
++    const char *app_id = getenv( "SteamAppId" );
++    if (size == 1048576) return TRUE;
++    return size == 65536 && marker && !strcmp( marker, "1" ) &&
++           app_id && !strcmp( app_id, "8190" ) && (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++}
++
+ static VkExternalMemoryHandleTypeFlagBits get_host_external_memory_type(void)
+ {
+     struct vulkan_device_extensions extensions = {.has_VK_KHR_external_memory_win32 = 1};
+@@ -1130,7 +1141,8 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
+     mem_flags = physical_device->memory_properties.memoryTypes[alloc_info->memoryTypeIndex].propertyFlags;
+     if (bokeh_export && (!bokeh_export_enabled() ||
+         !device->extensions.has_VK_KHR_external_memory_fd || !device->extensions.has_VK_EXT_external_memory_dma_buf ||
+-        alloc_info->allocationSize != 1048576 || !dedicated || !dedicated->buffer || dedicated->image ||
++        !bokeh_export_size_supported( alloc_info->allocationSize, mem_flags ) ||
++        !dedicated || !dedicated->buffer || dedicated->image ||
+         pointer_info || import_win32 ||
+         (mem_flags & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) !=
+         (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)))
