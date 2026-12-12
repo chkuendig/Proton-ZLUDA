@@ -6,9 +6,8 @@ CUDA parts of Windows games, mostly GPU PhysX and APEX effects, on AMD GPUs.
 The work is developed and tested on the Steam Deck.
 
 Fork components:
-- [ZLUDA][zluda-fork]: the CUDA backend. It is upstream ZLUDA plus
-  [two runtime/compiler commits][zluda-base] and the
-  [legacy PTX series][zluda-legacy].
+- [ZLUDA][zluda-fork]: the CUDA backend. It is upstream ZLUDA `f483e628` plus
+  [23 commits][zluda-base], including the [legacy PTX series][zluda-legacy].
 - [ROCm LLVM][llvm-smem]: the LLVM ZLUDA compiles with, plus one AMDGPU fix.
 - [zluda-wine][zluda-wine]: the Wine `nvcuda` bridge for 32-bit and 64-bit games.
 - Patches applied at build time:
@@ -20,10 +19,13 @@ Everything else is Valve's Proton (base `bc896217`).
 
 [zluda]: https://github.com/vosen/ZLUDA
 [zluda-fork]: https://github.com/chkuendig/ZLUDA
-[zluda-base]: https://github.com/vosen/ZLUDA/compare/f4df215edbc3b6698a1c61ef7a8688fdff3872be...chkuendig:ZLUDA:5220554de03a471de81a895e7b0dce3d10cf6f1c
-[zluda-runtime]: https://github.com/chkuendig/ZLUDA/commit/806d3392fd7b3d2f9632692075857aec68e8e9c9
-[zluda-contexts]: https://github.com/chkuendig/ZLUDA/commit/5220554de03a471de81a895e7b0dce3d10cf6f1c
-[zluda-legacy]: https://github.com/chkuendig/ZLUDA/compare/5220554de03a471de81a895e7b0dce3d10cf6f1c...39ef5ce92bb7c2363ba756b3316b8cfce65d5b65
+[zluda-base]: https://github.com/vosen/ZLUDA/compare/f483e6289378363aaeea43dbe9456698420fb945...chkuendig:ZLUDA:19d666b08a6e5766e0853613570191f0bad2be8e
+[zluda-war]: https://github.com/chkuendig/ZLUDA/commit/21b51733f1e40abe33b54d18901b000caab059fc
+[zluda-texcache]: https://github.com/chkuendig/ZLUDA/commit/42f8cc755787a23c4e348b9a5aafbe98b8004498
+[zluda-primary]: https://github.com/chkuendig/ZLUDA/commit/3cdde0413c9164a20698a6c01e457d352a72a51d
+[zluda-contexts]: https://github.com/chkuendig/ZLUDA/commit/838f857b2a34d4366240e48fcc29f9840c37a087
+[zluda-runtime]: https://github.com/chkuendig/ZLUDA/commit/d17393a80b0db826c1459f8a1878587efc25e378
+[zluda-legacy]: https://github.com/chkuendig/ZLUDA/compare/838f857b2a34d4366240e48fcc29f9840c37a087...7b1e178a8a0900519fc26462278ef4d4a1ccc109
 [llvm-smem]: https://github.com/chkuendig/llvm-project/commit/c83b929aeff0aa6b9877c6712e9914d1275b1d36
 [zluda-wine]: https://github.com/chkuendig/zluda-wine
 [zluda-wine-pe32]: https://github.com/chkuendig/zluda-wine/compare/be3ba09a0a982ab8625cbe0b1620768c9294e9b5...bf80022f07cf66fbec96445cf77c12d2081c32ee
@@ -133,15 +135,15 @@ has not been shown to work yet.
   at the menu, before any CUDA context was created; gameplay is not tested yet.
 
 **Batman: Arkham Knight**
-- [ZLUDA][zluda-runtime]: a generic PTX pass inserts barriers for shared-memory
+- [ZLUDA][zluda-war]: a generic PTX pass inserts barriers for shared-memory
   write-after-read races. Knight's CUB 1.0.2 radix-sort downsweep lacks the
   `CTA_SYNC` that NVIDIA added in CUB 1.8.0; on AMD this faulted the GPU. The
   pass also replaces "precise memory" mode, which only masked the race and cost
   about 4 % of frame rate.
-- [ZLUDA][zluda-runtime]: legacy texture references keep cached bindings instead
+- [ZLUDA][zluda-texcache]: legacy texture references keep cached bindings instead
   of rebinding with host-blocking copies (about +13 % average frame rate on the
   Deck). A bound array stays alive until no texture reference shows it.
-- [ZLUDA][zluda-runtime]: HIP's legacy `hipTexRefSetArray` overwrote half-float
+- [ZLUDA][zluda-texcache]: HIP's legacy `hipTexRefSetArray` overwrote half-float
   array views with UINT16, which broke the smoke; the format is now overridden
   explicitly.
 - [dxvk-nvapi][nvapi-discover]: `NvAPI_GPU_CudaEnumComputeCapableGpus` reports
@@ -158,7 +160,7 @@ has not been shown to work yet.
   with `Borderlands2.exe` and `-NoSplash` is added, so the game starts directly.
 
 **FluidMark**
-- [ZLUDA][zluda-runtime]: the same barrier pass also covers shared-memory
+- [ZLUDA][zluda-war]: the same barrier pass also covers shared-memory
   write-after-write races. FluidMark's PhysX runtime (`PhysXCore.dll` 2.8.4.12,
   CUDPP `scan4`) zero-pads and writes per-warp totals to shared memory without a
   barrier between them, which faulted the GPU on AMD.
@@ -201,7 +203,7 @@ has not been shown to work yet.
   without PTX, which ZLUDA cannot translate, so PhysX runs on the CPU.
 
 **All games**
-- [ZLUDA][zluda-runtime]: runtime-owned primary contexts keep their flags and
+- [ZLUDA][zluda-primary]: runtime-owned primary contexts keep their flags and
   retain counts.
 - [ZLUDA][zluda-contexts]: destroying a primary context is rejected, and
   destroyed handles are detached.
