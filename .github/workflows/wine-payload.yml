@@ -1,7 +1,7 @@
 name: Build complete Proton Wine payload
 on:
   push:
-    branches: [ci/jc2-complete-wine-20261213]
+    branches: [ci/jc2-complete-wine-r1-20261213]
   workflow_dispatch:
 permissions:
   contents: read
@@ -28,7 +28,7 @@ jobs:
           persist-credentials: false
       - name: Check out the Wine build and runtime dependencies
         run: |
-          git submodule update --init --recursive --depth=1 --filter=blob:none --jobs=3 --             wine gst-orc gstreamer graphene ffmpeg openfst kaldi vosk-api piper vkd3d             Vulkan-Headers SPIRV-Headers Vulkan-Loader OpenXR-SDK openvr
+          git submodule update --init --recursive --depth=1 --filter=blob:none --jobs=3 --             wine gst-orc gstreamer graphene ffmpeg openfst kaldi vosk-api piper vkd3d             Vulkan-Headers SPIRV-Headers OpenXR-SDK openvr
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: piper-cache
         with:
