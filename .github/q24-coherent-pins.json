@@ -10,10 +10,10 @@
   },
   "patches": {
     "patches/wine/0001-ntdll-restore-thread-state-after-steamclient-fault.patch": "ca9a74842745695ba7fa40338922cfeafdea9885ac2228f91c41f00cc0073553",
-    "patches/wine/0002-q24-native-vulkan-query.patch": "ddf5348ffe1f554e4c8d4e0305027d1a4d85193456791f28f8d3d29a2ca13372"
+    "patches/wine/0002-win32u-export-vulkan-host-handles.patch": "66800a7182dedca07f47efaa9ad75d10dbd7b02c46be4eaf88a321bfd79ab1de"
   },
   "effective_source": {
-    "src-wine/dlls/win32u/vulkan.c": "5f51fc7af04340eb61ec752f69bf50aca8029bcc6cbb39c580ad3fa3a2761e82",
+    "src-wine/dlls/win32u/vulkan.c": "ec0ec7c0f0b0dbc4b2aef9d193f3689a09141967f05c930e5d3fa2dc3daffb27",
     "src-wine/dlls/winevulkan/make_vulkan": "364ba7312b9ae23106e4e2e950ad7566991ffbd83700cca1917cf604db01cc28",
     "src-wine/include/wine/vulkan_driver.h": "c509bf1d9914abc7872cd690f93b93453df2d6d4b9f8af9ca254ce5eb86cca73"
   },
