@@ -39,7 +39,7 @@ def wine_sources(build):
     require(sources == {name:sha for name,sha in PINS['effective_source'].items() if name.startswith('src-wine/')},
             'Compiled Wine sources differ from the reviewed files')
     return {'wine':source,'patches':patches,'effective_source':sources,
-            'review_manifest_sha256':PINS['review_manifest_sha256']}
+            'probe_receipt_sha256':PINS['probe_receipt_sha256']}
 
 
 def inventory(root):

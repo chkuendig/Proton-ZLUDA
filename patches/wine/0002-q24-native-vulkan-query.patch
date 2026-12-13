@@ -1,0 +1,42 @@
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 911db79..c5d6f20 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -4186,6 +4186,37 @@ const struct vulkan_funcs *__wine_get_vulkan_driver( UINT version )
+     return &vulkan_funcs;
+ }
+ 
++/* Unix interop with a live Wine Vulkan device. Allocation and submission
++ * remain with the caller, which must keep the client objects alive and use
++ * the owner's submission lock. The uint32_t inputs are WoW64 handles. */
++DECLSPEC_EXPORT BOOL __wine_q24_query_native_vulkan( UINT version, const UINT32 client[6], UINT64 native[5] )
++{
++    struct vulkan_instance *instance;
++    struct vulkan_physical_device *physical;
++    struct vulkan_device *device;
++    struct vulkan_queue *queue;
++
++    if (version != 1 || !client || !native || !p_vkGetInstanceProcAddr ||
++        !client[0] || !client[1] || !client[2] || !client[3]) return FALSE;
++
++    instance = vulkan_instance_from_handle( ULongToPtr( client[0] ) );
++    physical = vulkan_physical_device_from_handle( ULongToPtr( client[1] ) );
++    device = vulkan_device_from_handle( ULongToPtr( client[2] ) );
++    queue = vulkan_queue_from_handle( ULongToPtr( client[3] ) );
++    if (!instance || !physical || !device || !queue || physical->instance != instance ||
++        device->physical_device != physical || queue->device != device || queue->info.flags ||
++        queue->info.queueFamilyIndex != client[4] || queue->info.queueIndex != client[5] ||
++        !device->extensions.has_VK_KHR_external_memory_fd || !device->p_vkGetMemoryFdKHR)
++        return FALSE;
++
++    native[0] = instance->host.handle;
++    native[1] = physical->host.handle;
++    native[2] = device->host.handle;
++    native[3] = queue->host.handle;
++    native[4] = (UINT_PTR)p_vkGetInstanceProcAddr;
++    return TRUE;
++}
++
+ /* unix side client-like instance wrapper to fit with the vulkan wrapping infrastructure */
+ struct instance_wrapper
+ {
