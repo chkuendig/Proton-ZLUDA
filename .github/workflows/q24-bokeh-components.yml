@@ -1,7 +1,7 @@
 name: Build Bokeh marker components
 on:
   push:
-    branches: [ci/jc2-bokeh-z63-dxvk-20261213]
+    branches: [ci/jc2-bokeh-z66-dxvk-20261213]
 permissions:
   contents: read
 concurrency:

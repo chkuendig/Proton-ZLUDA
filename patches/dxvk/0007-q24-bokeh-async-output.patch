@@ -1,0 +1,450 @@
+diff --git a/src/d3d11/d3d11_bokeh.h b/src/d3d11/d3d11_bokeh.h
+index 76222eb..2e3f698 100644
+--- a/src/d3d11/d3d11_bokeh.h
++++ b/src/d3d11/d3d11_bokeh.h
+@@ -31,24 +31,44 @@ namespace dxvk {
+     D3D11BokehBacking& operator=(const D3D11BokehBacking&) = delete;
+ 
+     ~D3D11BokehBacking() {
++      {
++        std::lock_guard lock(m_pairMutex);
++        m_pairClosing = true;
++      }
++      m_pairReady.notify_one();
++      if (m_pairWorker.joinable()) m_pairWorker.join();
+       if (m_returnThread.joinable()) m_returnThread.join();
+       const auto vk = m_device->vkd();
+       if (m_returnFence && m_returnSubmitted &&
+           vk->vkWaitForFences(vk->device(), 1, &m_returnFence, VK_TRUE, 3000000000ull) != VK_SUCCESS)
+         m_failed = true;
++      for (const auto& slot : m_pairSlots) {
++        if (slot.released && vk->vkWaitForFences(vk->device(), 1, &slot.released, VK_TRUE, 50000000ull) != VK_SUCCESS)
++          m_failed = true;
++        if (slot.returned && vk->vkWaitForFences(vk->device(), 1, &slot.returned, VK_TRUE, 50000000ull) != VK_SUCCESS)
++          m_failed = true;
++      }
+       if (m_foreign || m_failed) {
+-        // Both submissions may still refer to the marker allocation.
++        // Pending barriers can still access either exported allocation.
++        if (m_importLifetime) m_importLifetime->incRef();
++        if (m_pairOutputLifetime) m_pairOutputLifetime->incRef();
+         m_flag.release();
+         return;
+       }
+ 
+       if (m_returnTimeline) vk->vkDestroySemaphore(vk->device(), m_returnTimeline, nullptr);
++      for (const auto& slot : m_pairSlots) {
++        if (slot.released) vk->vkDestroyFence(vk->device(), slot.released, nullptr);
++        if (slot.returned) vk->vkDestroyFence(vk->device(), slot.returned, nullptr);
++      }
+       if (m_returnFence) vk->vkDestroyFence(vk->device(), m_returnFence, nullptr);
+       if (m_timeline) vk->vkDestroySemaphore(vk->device(), m_timeline, nullptr);
+       if (m_pool) vk->vkDestroyCommandPool(vk->device(), m_pool, nullptr);
+       if (m_fence) vk->vkDestroyFence(vk->device(), m_fence, nullptr);
+-      if (m_buffer) vk->vkDestroyBuffer(vk->device(), m_buffer, nullptr);
+-      if (m_memory) vk->vkFreeMemory(vk->device(), m_memory, nullptr);
++      if (!m_importLifetime) {
++        if (m_buffer) vk->vkDestroyBuffer(vk->device(), m_buffer, nullptr);
++        if (m_memory) vk->vkFreeMemory(vk->device(), m_memory, nullptr);
++      }
+     }
+ 
+     VkResult create(VkBufferUsageFlags usage, uint32_t size = Extent) {
+@@ -171,6 +191,12 @@ namespace dxvk {
+ 
+     VkBuffer buffer() const { return m_buffer; }
+ 
++    bool transferAllocationOwnership(const Rc<DxvkResourceAllocation>& allocation) {
++      if (!allocation->ownImportedBuffer(m_buffer, m_memory)) return false;
++      m_importLifetime = allocation;
++      return true;
++    }
++
+     VkResult exportFd(int* fd) const {
+       const auto vk = m_device->vkd();
+       VkMemoryGetFdInfoKHR info = { VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR };
+@@ -385,6 +411,106 @@ namespace dxvk {
+       return VK_SUCCESS;
+     }
+ 
++    VkResult releasePair(uint32_t epoch, D3D11BokehBacking& output) {
++      if (m_failed || output.m_failed || m_pairFailed.load() || m_foreign || output.m_foreign || !m_flag ||
++          !m_importLifetime || !output.m_importLifetime ||
++          &output == this || output.m_flag || m_epoch + 1 != epoch || !epoch)
++        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      if (m_pairOutputLifetime && m_pairOutputLifetime.ptr() != output.m_importLifetime.ptr())
++        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      auto rc = initPair();
++      if (rc != VK_SUCCESS) return logFailure("pair.init", rc);
++      m_pairOutputLifetime = output.m_importLifetime;
++      const auto vk = m_device->vkd();
++      auto& slot = m_pairSlots[epoch % m_pairSlots.size()];
++      if (vk->vkGetFenceStatus(vk->device(), slot.released) != VK_SUCCESS ||
++          vk->vkGetFenceStatus(vk->device(), slot.returned) != VK_SUCCESS)
++        return logFailure("pair.reuse", VK_NOT_READY);
++
++      rc = beginPairCommand(slot.commands[0]);
++      if (rc != VK_SUCCESS) return logFailure("pair.release.begin", rc);
++      barrier(slot.commands[0], true);
++      output.barrier(slot.commands[0], true);
++      rc = vk->vkEndCommandBuffer(slot.commands[0]);
++      if (rc == VK_SUCCESS) rc = beginPairCommand(slot.commands[1]);
++      if (rc != VK_SUCCESS) return logFailure("pair.flag.begin", rc);
++      m_flag->barrier(slot.commands[1], false);
++      vk->vkCmdFillBuffer(slot.commands[1], m_flag->m_buffer, FlagOffset, 4, epoch);
++      m_flag->barrier(slot.commands[1], true);
++      rc = vk->vkEndCommandBuffer(slot.commands[1]);
++      if (rc != VK_SUCCESS) return logFailure("pair.flag.end", rc);
++
++      const uint64_t value = epoch;
++      VkTimelineSemaphoreSubmitInfo signal = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
++      signal.signalSemaphoreValueCount = 1;
++      signal.pSignalSemaphoreValues = &value;
++      VkTimelineSemaphoreSubmitInfo wait = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
++      wait.waitSemaphoreValueCount = 1;
++      wait.pWaitSemaphoreValues = &value;
++      const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++      std::array<VkSubmitInfo, 2> submits{};
++      submits[0] = { VK_STRUCTURE_TYPE_SUBMIT_INFO, &signal };
++      submits[0].commandBufferCount = 1;
++      submits[0].pCommandBuffers = &slot.commands[0];
++      submits[0].signalSemaphoreCount = 1;
++      submits[0].pSignalSemaphores = &m_timeline;
++      submits[1] = { VK_STRUCTURE_TYPE_SUBMIT_INFO, &wait };
++      submits[1].waitSemaphoreCount = 1;
++      submits[1].pWaitSemaphores = &m_timeline;
++      submits[1].pWaitDstStageMask = &stage;
++      submits[1].commandBufferCount = 1;
++      submits[1].pCommandBuffers = &slot.commands[1];
++      rc = submitPair(submits.data(), 2, slot.released);
++      if (rc != VK_SUCCESS) {
++        m_failed = output.m_failed = true;
++        return logFailure("pair.release.submit", rc);
++      }
++      slot.epoch = epoch;
++      slot.output = &output;
++      m_epoch = epoch;
++      m_foreign = output.m_foreign = true;
++      return VK_SUCCESS;
++    }
++
++    VkResult returnPair(uint32_t epoch, D3D11BokehBacking& output, PFN_ZLUDA_BOKEH_COMPLETE complete) {
++      auto& slot = m_pairSlots[epoch % m_pairSlots.size()];
++      if (m_failed || m_pairFailed.load() || !m_pairInitialized || !m_foreign || !output.m_foreign ||
++          epoch != m_epoch || slot.epoch != epoch || slot.output != &output || !complete)
++        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      const auto vk = m_device->vkd();
++      auto rc = beginPairCommand(slot.commands[2]);
++      if (rc != VK_SUCCESS) return logFailure("pair.return.begin", rc);
++      barrier(slot.commands[2], false);
++      output.barrier(slot.commands[2], false);
++      rc = vk->vkEndCommandBuffer(slot.commands[2]);
++      if (rc != VK_SUCCESS) return logFailure("pair.return.end", rc);
++
++      const uint64_t value = epoch;
++      VkTimelineSemaphoreSubmitInfo timeline = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
++      timeline.waitSemaphoreValueCount = 1;
++      timeline.pWaitSemaphoreValues = &value;
++      const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++      VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO, &timeline };
++      submit.waitSemaphoreCount = 1;
++      submit.pWaitSemaphores = &m_returnTimeline;
++      submit.pWaitDstStageMask = &stage;
++      submit.commandBufferCount = 1;
++      submit.pCommandBuffers = &slot.commands[2];
++      rc = submitPair(&submit, 1, slot.returned);
++      if (rc != VK_SUCCESS) {
++        m_failed = output.m_failed = true;
++        return logFailure("pair.return.submit", rc);
++      }
++      {
++        std::lock_guard lock(m_pairMutex);
++        slot.complete = complete;
++        m_pairPosted = epoch;
++      }
++      m_pairReady.notify_one();
++      m_foreign = output.m_foreign = false;
++      return VK_SUCCESS;
++    }
++
+     bool returned(uint32_t epoch) {
+       // Only the equality oracle checks the fence on the CPU. Normal queue
+       // consumers already wait on the return timeline in queue order.
+@@ -393,24 +519,113 @@ namespace dxvk {
+           env::getEnvVar("ZLUDA_WINE_BOKEH_RETURN") != "1" ||
+           env::getEnvVar("ZLUDA_WINE_BOKEH_ORACLE") == "0")
+         return false;
+-      if (!m_returnSubmitted || m_epoch != epoch || m_foreign) {
+-        Logger::err(str::format("Bokeh return fence refused epoch=", epoch, " submitted=", m_returnSubmitted,
++      const auto& slot = m_pairSlots[epoch % m_pairSlots.size()];
++      const bool submitted = m_pairInitialized ? slot.epoch == epoch && slot.complete : m_returnSubmitted;
++      if (!submitted || m_epoch != epoch || m_foreign) {
++        Logger::err(str::format("Bokeh return fence refused epoch=", epoch, " submitted=", submitted,
+           " current_epoch=", m_epoch, " foreign=", m_foreign));
+         return false;
+       }
+       const auto vk = m_device->vkd();
+       const auto start = std::chrono::steady_clock::now();
+-      const auto result = vk->vkWaitForFences(vk->device(), 1, &m_returnFence, VK_TRUE, 50000000ull);
++      const auto fence = m_pairInitialized ? slot.returned : m_returnFence;
++      const auto result = vk->vkWaitForFences(vk->device(), 1, &fence, VK_TRUE, 50000000ull);
+       const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(
+         std::chrono::steady_clock::now() - start).count();
+       Logger::info(str::format("Bokeh return fence epoch=", epoch, " vk=", int32_t(result), " waited_us=", waited));
+       if (result != VK_SUCCESS)
+         return false;
++      if (m_pairInitialized) return !m_pairFailed.load();
+       if (m_returnThread.joinable()) m_returnThread.join();
+       return m_returnStatus.load() == VK_SUCCESS;
+     }
+ 
+   private:
++    struct PairSlot {
++      std::array<VkCommandBuffer, 3> commands{};
++      VkFence released = VK_NULL_HANDLE;
++      VkFence returned = VK_NULL_HANDLE;
++      uint32_t epoch = 0;
++      D3D11BokehBacking* output = nullptr;
++      PFN_ZLUDA_BOKEH_COMPLETE complete = nullptr;
++    };
++
++    VkResult initPair() {
++      if (m_pairInitialized) return VK_SUCCESS;
++      const auto vk = m_device->vkd();
++      VkSemaphoreTypeCreateInfo type = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
++      type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
++      VkSemaphoreCreateInfo semaphore = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type };
++      auto rc = vk->vkCreateSemaphore(vk->device(), &semaphore, nullptr, &m_returnTimeline);
++      if (rc != VK_SUCCESS) return rc;
++      VkCommandBufferAllocateInfo cmd = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
++      cmd.commandPool = m_pool;
++      cmd.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++      cmd.commandBufferCount = 3;
++      VkFenceCreateInfo fence = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
++      fence.flags = VK_FENCE_CREATE_SIGNALED_BIT;
++      for (auto& slot : m_pairSlots) {
++        rc = vk->vkAllocateCommandBuffers(vk->device(), &cmd, slot.commands.data());
++        if (rc == VK_SUCCESS) rc = vk->vkCreateFence(vk->device(), &fence, nullptr, &slot.released);
++        if (rc == VK_SUCCESS) rc = vk->vkCreateFence(vk->device(), &fence, nullptr, &slot.returned);
++        if (rc != VK_SUCCESS) return rc;
++      }
++      try {
++        m_pairWorker = dxvk::thread([this] { pairWorker(); });
++      } catch (const std::exception&) {
++        return VK_ERROR_OUT_OF_HOST_MEMORY;
++      }
++      m_pairInitialized = true;
++      return VK_SUCCESS;
++    }
++
++    void pairWorker() {
++      const auto vk = m_device->vkd();
++      uint64_t next = 1;
++      for (;;) {
++        PFN_ZLUDA_BOKEH_COMPLETE complete;
++        {
++          std::unique_lock lock(m_pairMutex);
++          m_pairReady.wait(lock, [&] { return m_pairClosing || next <= m_pairPosted; });
++          if (next > m_pairPosted) return;
++          complete = m_pairSlots[next % m_pairSlots.size()].complete;
++        }
++        if (!complete || complete(uint32_t(next)) != S_OK) {
++          m_pairFailed.store(true);
++          Logger::err(str::format("Bokeh return worker could not drain HIP epoch=", next));
++          return;
++        }
++        VkSemaphoreSignalInfo signal = { VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO };
++        signal.semaphore = m_returnTimeline;
++        signal.value = next;
++        const auto rc = vk->vkSignalSemaphore(vk->device(), &signal);
++        if (rc != VK_SUCCESS) {
++          m_pairFailed.store(true);
++          logFailure("pair.return.signal", rc);
++          return;
++        }
++        ++next;
++      }
++    }
++
++    VkResult beginPairCommand(VkCommandBuffer command) {
++      const auto vk = m_device->vkd();
++      auto rc = vk->vkResetCommandBuffer(command, 0);
++      VkCommandBufferBeginInfo info = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
++      info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++      return rc == VK_SUCCESS ? vk->vkBeginCommandBuffer(command, &info) : rc;
++    }
++
++    VkResult submitPair(const VkSubmitInfo* submits, uint32_t count, VkFence fence) {
++      const auto vk = m_device->vkd();
++      auto rc = vk->vkResetFences(vk->device(), 1, &fence);
++      if (rc != VK_SUCCESS) return rc;
++      m_device->lockSubmission();
++      rc = vk->vkQueueSubmit(m_device->queues().graphics.queueHandle, count, submits, fence);
++      m_device->unlockSubmission();
++      return rc;
++    }
++
+     VkResult logFailure(const char* stage, VkResult rc) const {
+       Logger::err(str::format("Bokeh ", stage, " bytes=", m_size, " vk=", int32_t(rc)));
+       return rc;
+@@ -466,6 +681,17 @@ namespace dxvk {
+       return rc;
+     }
+ 
++    std::array<PairSlot, 8> m_pairSlots{};
++    dxvk::mutex m_pairMutex;
++    dxvk::condition_variable m_pairReady;
++    dxvk::thread m_pairWorker;
++    uint32_t m_pairPosted = 0;
++    bool m_pairClosing = false;
++    bool m_pairInitialized = false;
++    std::atomic<bool> m_pairFailed{false};
++    Rc<DxvkResourceAllocation> m_importLifetime;
++    Rc<DxvkResourceAllocation> m_pairOutputLifetime;
++
+     Rc<DxvkDevice> m_device;
+     VkBuffer m_buffer = VK_NULL_HANDLE;
+     VkDeviceMemory m_memory = VK_NULL_HANDLE;
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+index 1e96fe8..c9aa05e 100644
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -347,6 +347,9 @@ namespace dxvk {
+         return E_FAIL;
+       }
+       stage = "installBacking";
++      if (env::getEnvVar("ZLUDA_WINE_BOKEH_ASYNC") == "1" &&
++          !candidate->transferAllocationOwnership(buffer->storage()))
++        return E_FAIL;
+       m_buffers[0].buffer = std::move(buffer);
+       m_buffers[0].slice = m_buffers[0].buffer->storage();
+       m_bokeh = std::move(candidate);
+@@ -376,6 +379,21 @@ namespace dxvk {
+   HRESULT D3D11CommonTexture::CheckBokehReturn(UINT Epoch) {
+     return m_bokeh && m_bokeh->returned(Epoch) ? S_OK : E_FAIL;
+   }
++
++  HRESULT D3D11CommonTexture::ReleaseBokehPair(UINT Epoch, D3D11CommonTexture* Output) {
++    if (!m_bokeh || !Output || !Output->m_bokeh || Output->m_device != m_device)
++      return E_INVALIDARG;
++    // Drain host submission commands only. Neither call waits on a GPU fence.
++    m_device->GetContext()->Flush();
++    m_device->GetContext()->SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
++    return m_bokeh->releasePair(Epoch, *Output->m_bokeh) == VK_SUCCESS ? S_OK : E_FAIL;
++  }
++
++  HRESULT D3D11CommonTexture::QueueBokehPair(UINT Epoch, D3D11CommonTexture* Output, PFN_ZLUDA_BOKEH_COMPLETE Complete) {
++    if (!m_bokeh || !Output || !Output->m_bokeh || !Complete || Output->m_device != m_device)
++      return E_INVALIDARG;
++    return m_bokeh->returnPair(Epoch, *Output->m_bokeh, Complete) == VK_SUCCESS ? S_OK : E_FAIL;
++  }
+   
+   
+   VkDeviceSize D3D11CommonTexture::ComputeMappedOffset(UINT Subresource, UINT Plane, VkOffset3D Offset) const {
+@@ -1359,6 +1377,14 @@ namespace dxvk {
+     return m_texture->CheckBokehReturn(Epoch);
+   }
+ 
++  HRESULT STDMETHODCALLTYPE D3D11VkInteropSurface::ReleaseBokehPair(UINT Epoch, ID3D11Resource* Output) {
++    return Output ? m_texture->ReleaseBokehPair(Epoch, GetCommonTexture(Output)) : E_INVALIDARG;
++  }
++
++  HRESULT STDMETHODCALLTYPE D3D11VkInteropSurface::QueueBokehPair(UINT Epoch, ID3D11Resource* Output, PFN_ZLUDA_BOKEH_COMPLETE Complete) {
++    return Output ? m_texture->QueueBokehPair(Epoch, GetCommonTexture(Output), Complete) : E_INVALIDARG;
++  }
++
+   HRESULT STDMETHODCALLTYPE D3D11VkInteropSurface::GetVulkanImageInfo(
+           VkImage*              pHandle,
+           VkImageLayout*        pLayout,
+@@ -1662,6 +1688,13 @@ namespace dxvk {
+       *ppvObject = ref(static_cast<IDXGIZludaBokehReturn*>(&m_interop));
+       return S_OK;
+     }
++    if (riid == __uuidof(IDXGIZludaBokehPair) && env::is32BitHostPlatform() &&
++        env::getEnvVar("SteamAppId") == "8190" && env::getEnvVar("ZLUDA_WINE_BOKEH_RETURN") == "1" &&
++        env::getEnvVar("ZLUDA_WINE_BOKEH_FLAG") == "1" && env::getEnvVar("ZLUDA_WINE_BOKEH_SHARE") == "1" &&
++        env::getEnvVar("ZLUDA_WINE_BOKEH_ASYNC") == "1") {
++      *ppvObject = ref(static_cast<IDXGIZludaBokehPair*>(&m_interop));
++      return S_OK;
++    }
+ 
+     if (riid == __uuidof(IDXGIZludaBokehStage) &&
+         env::getEnvVar("ZLUDA_WINE_BOKEH_SHARE") == "1") {
+diff --git a/src/d3d11/d3d11_texture.h b/src/d3d11/d3d11_texture.h
+index 62cc538..23f07ac 100644
+--- a/src/d3d11/d3d11_texture.h
++++ b/src/d3d11/d3d11_texture.h
+@@ -104,6 +104,8 @@ namespace dxvk {
+     HRESULT PrepareBokehStage(UINT Pitch, UINT Bytes, int* Fd, UINT* Pci, int* FlagFd = nullptr);
+     HRESULT TransferBokehStage(BOOL Release, UINT Epoch = 0);
+     HRESULT QueueBokehReturn(UINT Epoch, UINT Token, PFN_ZLUDA_BOKEH_COMPLETE Complete);
++    HRESULT ReleaseBokehPair(UINT Epoch, D3D11CommonTexture* Output);
++    HRESULT QueueBokehPair(UINT Epoch, D3D11CommonTexture* Output, PFN_ZLUDA_BOKEH_COMPLETE Complete);
+     HRESULT CheckBokehReturn(UINT Epoch);
+     
+     /**
+@@ -719,7 +721,7 @@ namespace dxvk {
+    * Provides access to the underlying Vulkan
+    * texture to external Vulkan libraries.
+    */
+-  class D3D11VkInteropSurface : public IDXGIVkInteropSurface, public IDXGIZludaBokehStage, public IDXGIZludaBokehFlag, public IDXGIZludaBokehReturn {
++  class D3D11VkInteropSurface : public IDXGIVkInteropSurface, public IDXGIZludaBokehStage, public IDXGIZludaBokehFlag, public IDXGIZludaBokehPair {
+     
+   public:
+     
+@@ -750,6 +752,8 @@ namespace dxvk {
+     HRESULT STDMETHODCALLTYPE PrepareBokehFlag(UINT Pitch, UINT Bytes, int* PayloadFd, int* FlagFd, UINT* Pci) override;
+     HRESULT STDMETHODCALLTYPE TransferBokehFlag(BOOL Release, UINT Epoch) override;
+     HRESULT STDMETHODCALLTYPE QueueBokehReturn(UINT Epoch, UINT Token, PFN_ZLUDA_BOKEH_COMPLETE Complete) override;
++    HRESULT STDMETHODCALLTYPE ReleaseBokehPair(UINT Epoch, ID3D11Resource* Output) override;
++    HRESULT STDMETHODCALLTYPE QueueBokehPair(UINT Epoch, ID3D11Resource* Output, PFN_ZLUDA_BOKEH_COMPLETE Complete) override;
+     HRESULT STDMETHODCALLTYPE CheckBokehReturn(UINT Epoch) override;
+ 
+   private:
+diff --git a/src/dxgi/dxgi_interfaces.h b/src/dxgi/dxgi_interfaces.h
+index bf41cd4..197ceda 100644
+--- a/src/dxgi/dxgi_interfaces.h
++++ b/src/dxgi/dxgi_interfaces.h
+@@ -282,6 +282,13 @@ IDXGIZludaBokehReturn : public IUnknown {
+   virtual HRESULT STDMETHODCALLTYPE CheckBokehReturn(UINT Epoch) = 0;
+ };
+ 
++MIDL_INTERFACE("1452c1f2-16d1-491b-9fbf-1c02513888c7")
++IDXGIZludaBokehPair : public IDXGIZludaBokehReturn {
++  virtual HRESULT STDMETHODCALLTYPE ReleaseBokehPair(UINT Epoch, ID3D11Resource* Output) = 0;
++  virtual HRESULT STDMETHODCALLTYPE QueueBokehPair(UINT Epoch, ID3D11Resource* Output,
++    PFN_ZLUDA_BOKEH_COMPLETE Complete) = 0;
++};
++
+ MIDL_INTERFACE("5546cf8c-77e7-4341-b05d-8d4d5000e77d")
+ IDXGIVkInteropSurface : public IUnknown {
+   /**
+@@ -500,6 +507,7 @@ __CRT_UUID_DECL(IDXGIVkInteropDevice1,     0xe2ef5fa5,0xdc21,0x4af7,0x90,0xc4,0x
+ __CRT_UUID_DECL(IDXGIZludaBokehStage, 0x222562e1,0x842e,0x48ed,0xa6,0x2c,0x70,0xd6,0x55,0x2b,0x59,0x4d);
+ __CRT_UUID_DECL(IDXGIZludaBokehFlag, 0xff17e3c2,0x8381,0x49ef,0x88,0x36,0x81,0x37,0xcf,0x38,0xad,0xa5);
+ __CRT_UUID_DECL(IDXGIZludaBokehReturn, 0x05886f24,0x5a9e,0x40c5,0xb7,0x72,0x3e,0xf1,0xbe,0xb1,0xf4,0xe2);
++__CRT_UUID_DECL(IDXGIZludaBokehPair, 0x1452c1f2,0x16d1,0x491b,0x9f,0xbf,0x1c,0x02,0x51,0x38,0x88,0xc7);
+ __CRT_UUID_DECL(IDXGIVkInteropSurface,     0x5546cf8c,0x77e7,0x4341,0xb0,0x5d,0x8d,0x4d,0x50,0x00,0xe7,0x7d);
+ __CRT_UUID_DECL(IDXGIVkSurfaceFactory,     0x1e7895a1,0x1bc3,0x4f9c,0xa6,0x70,0x29,0x0a,0x4b,0xc9,0x58,0x1a);
+ __CRT_UUID_DECL(IDXGIVkSwapChain,          0xe4a9059e,0xb569,0x46ab,0x8d,0xe7,0x50,0x1b,0xd2,0xbc,0x7f,0x7a);
+diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
+index 6e263c9..f16499f 100644
+--- a/src/dxvk/dxvk_memory.h
++++ b/src/dxvk/dxvk_memory.h
+@@ -542,6 +542,16 @@ namespace dxvk {
+       return m_flags;
+     }
+ 
++    /** Transfer a dedicated buffer and its memory to this import's lifetime. */
++    bool ownImportedBuffer(VkBuffer buffer, VkDeviceMemory memory) {
++      if (m_type || !m_flags.test(DxvkAllocationFlag::Imported) || m_buffer != buffer || m_memory || !memory)
++        return false;
++      m_memory = memory;
++      m_flags.set(DxvkAllocationFlag::OwnsBuffer);
++      m_flags.set(DxvkAllocationFlag::OwnsMemory);
++      return true;
++    }
++
+     /**
+      * \brief Queries mapped memory region
+      * \returns Mapped memory region
