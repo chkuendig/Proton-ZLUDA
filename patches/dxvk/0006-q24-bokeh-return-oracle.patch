@@ -1,0 +1,32 @@
+diff --git a/src/d3d11/d3d11_bokeh.h b/src/d3d11/d3d11_bokeh.h
+index 090b638..76222eb 100644
+--- a/src/d3d11/d3d11_bokeh.h
++++ b/src/d3d11/d3d11_bokeh.h
+@@ -386,10 +386,25 @@ namespace dxvk {
+     }
+ 
+     bool returned(uint32_t epoch) {
+-      if (!m_returnSubmitted || m_epoch != epoch || m_foreign)
++      // Only the equality oracle checks the fence on the CPU. Normal queue
++      // consumers already wait on the return timeline in queue order.
++      if (env::getEnvVar("SteamAppId") != "8190" ||
++          env::getEnvVar("ZLUDA_WINE_BOKEH_FLAG") != "1" ||
++          env::getEnvVar("ZLUDA_WINE_BOKEH_RETURN") != "1" ||
++          env::getEnvVar("ZLUDA_WINE_BOKEH_ORACLE") == "0")
+         return false;
++      if (!m_returnSubmitted || m_epoch != epoch || m_foreign) {
++        Logger::err(str::format("Bokeh return fence refused epoch=", epoch, " submitted=", m_returnSubmitted,
++          " current_epoch=", m_epoch, " foreign=", m_foreign));
++        return false;
++      }
+       const auto vk = m_device->vkd();
+-      if (vk->vkGetFenceStatus(vk->device(), m_returnFence) != VK_SUCCESS)
++      const auto start = std::chrono::steady_clock::now();
++      const auto result = vk->vkWaitForFences(vk->device(), 1, &m_returnFence, VK_TRUE, 50000000ull);
++      const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now() - start).count();
++      Logger::info(str::format("Bokeh return fence epoch=", epoch, " vk=", int32_t(result), " waited_us=", waited));
++      if (result != VK_SUCCESS)
+         return false;
+       if (m_returnThread.joinable()) m_returnThread.join();
+       return m_returnStatus.load() == VK_SUCCESS;
