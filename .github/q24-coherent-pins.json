@@ -13,10 +13,11 @@
     "patches/dxvk/0002-q24-bokeh-flag.patch": "aaabe259479117e2a9c7d5ffcb69924fcdfc05a22f4ea39640070ea31c737f2d",
     "patches/wine/0001-ntdll-restore-thread-state-after-steamclient-fault.patch": "ca9a74842745695ba7fa40338922cfeafdea9885ac2228f91c41f00cc0073553",
     "patches/wine/0002-q10-bokeh-dma-buf.patch": "6a8f2255465742e4a74d172144c8b11e6fad1bc32b529afef363798bac840097",
-    "patches/wine/0003-q24-bokeh-flag.patch": "c6f82ae66a1764971dc8a8a19eaa7bd86cb0b1de07e75ea3035b3b966cd83556"
+    "patches/wine/0003-q24-bokeh-flag.patch": "c6f82ae66a1764971dc8a8a19eaa7bd86cb0b1de07e75ea3035b3b966cd83556",
+    "patches/wine/0004-q24-bokeh-water-allocation.patch": "ea8a09a4f90bdc62887ea3cfe522d98ec5bbe67f69e7a37e6c4cc0b316266f60"
   },
   "effective_source": {
-    "src-wine/dlls/win32u/vulkan.c": "4862fa8af6bb2cb7ef4292effb297783b970fb66a21d921da20ee1daf4206748",
+    "src-wine/dlls/win32u/vulkan.c": "59545745af9cda42e7ea1d65ce87b8328ebb9ccf92961ca29e591c52ac74879e",
     "src-wine/dlls/winevulkan/make_vulkan": "2c5a9e0e5767e7cd7f316a93aef1eb879dc366fe915963db4bd75f41d7bf60a9",
     "src-wine/include/wine/vulkan_driver.h": "78a7d3a755e18f6a441c5d09c4a46466642928b4880d98e4e94e4812346688a4",
     "src-dxvk/src/d3d11/d3d11_bokeh.h": "d8a858c718db0cb67b2c5606fc2615bb812158024273c073855364875127bbab",

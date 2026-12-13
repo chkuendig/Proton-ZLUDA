@@ -1,0 +1,21 @@
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 4295e42..d623131 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -315,8 +315,14 @@ static BOOL bokeh_export_size_supported( VkDeviceSize size, uint32_t flags )
+     const char *marker = getenv( "ZLUDA_WINE_BOKEH_FLAG" );
+     const char *app_id = getenv( "SteamAppId" );
+     if (size == 1048576) return TRUE;
+-    return size == 65536 && marker && !strcmp( marker, "1" ) &&
+-           app_id && !strcmp( app_id, "8190" ) && (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++    if (!marker || strcmp( marker, "1" ) || !app_id || strcmp( app_id, "8190" )) return FALSE;
++    if (size == 4194304)
++    {
++        const char *sharing = getenv( "ZLUDA_WINE_BOKEH_ASYNC" );
++        const char *returning = getenv( "ZLUDA_WINE_BOKEH_RETURN" );
++        return sharing && !strcmp( sharing, "1" ) && returning && !strcmp( returning, "1" );
++    }
++    return size == 65536 && (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+ }
+ 
+ static VkExternalMemoryHandleTypeFlagBits get_host_external_memory_type(void)
