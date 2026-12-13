@@ -10,6 +10,8 @@ import sys
 HERE = Path(__file__).resolve().parent
 PINS = json.loads((HERE/'q24-coherent-pins.json').read_text())
 EXPECTED = json.loads((HERE/'q24-wine-inventory.json').read_text())
+# The ZLUDA bridge component owns nvcuda; Wine's stub must never ship over it.
+BRIDGE_OWNED = {'files/lib/wine/i386-windows/nvcuda.dll', 'files/lib/wine/x86_64-windows/nvcuda.dll'}
 
 
 def digest(path):
@@ -47,6 +49,8 @@ def inventory(root):
         paths = [node, *node.rglob('*')] if node.is_dir() else [node]
         for path in paths:
             rel = path.relative_to(root).as_posix()
+            if rel in BRIDGE_OWNED:
+                continue
             st = path.lstat()
             info = {'mode':stat.S_IMODE(st.st_mode)}
             if path.is_symlink():
@@ -81,9 +85,10 @@ def main():
                 path.chmod(path.stat().st_mode & ~0o222)
     tree = inventory(out)
     archive = output/'wine-payload.tar.gz'
-    subprocess.run(['tar','-C',str(out),'-czf',str(archive),'--',*EXPECTED['roots']],check=True)
+    excludes = [f'--exclude={name}' for name in sorted(BRIDGE_OWNED)]
+    subprocess.run(['tar','-C',str(out),'-czf',str(archive),*excludes,'--',*EXPECTED['roots']],check=True)
     receipt = {'schema':1,'head':checkout(HERE.parent),'base':EXPECTED['base'],'sources':sources,
-               'roots':EXPECTED['roots'],'files':tree,
+               'roots':EXPECTED['roots'],'excluded_bridge_owned':sorted(BRIDGE_OWNED),'files':tree,
                'baseline_inventory_sha256':digest(HERE/'q24-wine-inventory.json'),
                'archive':{'name':archive.name,'sha256':digest(archive),'bytes':archive.stat().st_size}}
     (output/'WINE-PAYLOAD.json').write_text(json.dumps(receipt,indent=2)+'\n')
