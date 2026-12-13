@@ -1,0 +1,280 @@
+diff --git a/src/d3d11/d3d11_bokeh.h b/src/d3d11/d3d11_bokeh.h
+index 0dc7860..a1aceb7 100644
+--- a/src/d3d11/d3d11_bokeh.h
++++ b/src/d3d11/d3d11_bokeh.h
+@@ -2,10 +2,13 @@
+ 
+ #include "../dxvk/dxvk_device.h"
+ #include "../util/log/log.h"
++#include "../util/thread.h"
+ #include "../util/util_env.h"
+ #include "../util/util_string.h"
++#include "../dxgi/dxgi_interfaces.h"
+ 
+ #include <array>
++#include <atomic>
+ #include <memory>
+ 
+ namespace dxvk {
+@@ -28,13 +31,19 @@ namespace dxvk {
+     D3D11BokehBacking& operator=(const D3D11BokehBacking&) = delete;
+ 
+     ~D3D11BokehBacking() {
++      if (m_returnThread.joinable()) m_returnThread.join();
++      const auto vk = m_device->vkd();
++      if (m_returnFence && m_returnSubmitted &&
++          vk->vkWaitForFences(vk->device(), 1, &m_returnFence, VK_TRUE, 3000000000ull) != VK_SUCCESS)
++        m_failed = true;
+       if (m_foreign || m_failed) {
+         // Both submissions may still refer to the marker allocation.
+         m_flag.release();
+         return;
+       }
+ 
+-      const auto vk = m_device->vkd();
++      if (m_returnTimeline) vk->vkDestroySemaphore(vk->device(), m_returnTimeline, nullptr);
++      if (m_returnFence) vk->vkDestroyFence(vk->device(), m_returnFence, nullptr);
+       if (m_timeline) vk->vkDestroySemaphore(vk->device(), m_timeline, nullptr);
+       if (m_pool) vk->vkDestroyCommandPool(vk->device(), m_pool, nullptr);
+       if (m_fence) vk->vkDestroyFence(vk->device(), m_fence, nullptr);
+@@ -216,6 +225,16 @@ namespace dxvk {
+           (!m_flag && epoch))
+         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+ 
++      if (release && m_returnTimeline) {
++        // Only the producer buffers are recycled here. The return dependency
++        // is already in graphics queue order and has its own command buffer.
++        if (m_returnStatus.load() < VK_SUCCESS)
++          return VK_ERROR_UNKNOWN;
++        const auto ready = waitFence();
++        if (ready != VK_SUCCESS)
++          return ready;
++      }
++
+       // Keep every submitted object alive after uncertain ownership.
+       m_failed = true;
+       const auto vk = m_device->vkd();
+@@ -281,6 +300,101 @@ namespace dxvk {
+       return VK_SUCCESS;
+     }
+ 
++    VkResult queueReturn(uint32_t epoch, uint32_t token, PFN_ZLUDA_BOKEH_COMPLETE complete) {
++      if (m_failed || !m_flag || !m_foreign || epoch != m_epoch)
++        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++      const auto vk = m_device->vkd();
++      if (m_returnSubmitted) {
++        auto rc = vk->vkGetFenceStatus(vk->device(), m_returnFence);
++        if (rc != VK_SUCCESS)
++          return rc;
++        if (m_returnThread.joinable()) m_returnThread.join();
++        m_returnSubmitted = false;
++        if (m_returnStatus.load() != VK_SUCCESS)
++          return VK_ERROR_UNKNOWN;
++      }
++
++      if (!m_returnTimeline) {
++        VkSemaphoreTypeCreateInfo type = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
++        type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
++        VkSemaphoreCreateInfo info = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type };
++        VkFenceCreateInfo fence = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
++        VkCommandBufferAllocateInfo cmd = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
++        cmd.commandPool = m_pool;
++        cmd.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++        cmd.commandBufferCount = 1;
++        auto rc = vk->vkCreateSemaphore(vk->device(), &info, nullptr, &m_returnTimeline);
++        if (rc == VK_SUCCESS) rc = vk->vkCreateFence(vk->device(), &fence, nullptr, &m_returnFence);
++        if (rc == VK_SUCCESS) rc = vk->vkAllocateCommandBuffers(vk->device(), &cmd, &m_returnCommand);
++        if (rc != VK_SUCCESS) { m_failed = true; return rc; }
++      }
++
++      VkCommandBufferBeginInfo beginInfo = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
++      beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++      auto rc = vk->vkResetCommandBuffer(m_returnCommand, 0);
++      if (rc == VK_SUCCESS) rc = vk->vkBeginCommandBuffer(m_returnCommand, &beginInfo);
++      if (rc != VK_SUCCESS) return rc;
++      barrier(m_returnCommand, false);
++      rc = vk->vkEndCommandBuffer(m_returnCommand);
++      if (rc == VK_SUCCESS) rc = vk->vkResetFences(vk->device(), 1, &m_returnFence);
++      if (rc != VK_SUCCESS) return rc;
++
++      uint64_t value = epoch;
++      VkTimelineSemaphoreSubmitInfo timeline = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
++      timeline.waitSemaphoreValueCount = 1;
++      timeline.pWaitSemaphoreValues = &value;
++      const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++      VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO, &timeline };
++      submit.waitSemaphoreCount = 1;
++      submit.pWaitSemaphores = &m_returnTimeline;
++      submit.pWaitDstStageMask = &stage;
++      submit.commandBufferCount = 1;
++      submit.pCommandBuffers = &m_returnCommand;
++
++      // The PE caller already checked input equality after the legacy context
++      // sync. A failed callback can drain ownership safely, but fails this arm.
++      m_returnAck.store(false);
++      m_returnStatus.store(VK_NOT_READY);
++      try {
++        m_returnThread = dxvk::thread([this, vk, value, token, complete] {
++          const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
++          while (!m_returnAck.load() && std::chrono::steady_clock::now() < deadline)
++            Sleep(1);
++          const bool queued = m_returnAck.load();
++          const bool pending = queued && vk->vkGetFenceStatus(vk->device(), m_returnFence) == VK_NOT_READY;
++          const HRESULT done = complete(token);
++          VkSemaphoreSignalInfo signal = { VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO };
++          signal.semaphore = m_returnTimeline;
++          signal.value = value;
++          const auto result = vk->vkSignalSemaphore(vk->device(), &signal);
++          m_returnStatus.store(pending && done == S_OK && result == VK_SUCCESS ? VK_SUCCESS : VK_ERROR_UNKNOWN);
++          if (m_returnStatus.load() != VK_SUCCESS)
++            Logger::err("Bokeh: timeline return did not qualify");
++        });
++      } catch (const std::exception&) {
++        return VK_ERROR_OUT_OF_HOST_MEMORY;
++      }
++      m_device->lockSubmission();
++      rc = vk->vkQueueSubmit(m_device->queues().graphics.queueHandle, 1, &submit, m_returnFence);
++      m_device->unlockSubmission();
++      if (rc != VK_SUCCESS) { m_failed = true; return rc; }
++      m_returnSubmitted = true;
++      m_returnAck.store(true);
++      m_foreign = false;
++      return VK_SUCCESS;
++    }
++
++    bool returned(uint32_t epoch) {
++      if (!m_returnSubmitted || m_epoch != epoch || m_foreign)
++        return false;
++      const auto vk = m_device->vkd();
++      if (vk->vkGetFenceStatus(vk->device(), m_returnFence) != VK_SUCCESS)
++        return false;
++      if (m_returnThread.joinable()) m_returnThread.join();
++      return m_returnStatus.load() == VK_SUCCESS;
++    }
++
+   private:
+     VkResult logFailure(const char* stage, VkResult rc) const {
+       Logger::err(str::format("Bokeh ", stage, " bytes=", m_size, " vk=", int32_t(rc)));
+@@ -345,6 +459,13 @@ namespace dxvk {
+     VkFence m_fence = VK_NULL_HANDLE;
+     std::unique_ptr<D3D11BokehBacking> m_flag;
+     VkSemaphore m_timeline = VK_NULL_HANDLE;
++    VkSemaphore m_returnTimeline = VK_NULL_HANDLE;
++    VkCommandBuffer m_returnCommand = VK_NULL_HANDLE;
++    VkFence m_returnFence = VK_NULL_HANDLE;
++    dxvk::thread m_returnThread;
++    std::atomic<bool> m_returnAck{false};
++    std::atomic<int32_t> m_returnStatus{VK_SUCCESS};
++    bool m_returnSubmitted = false;
+     uint32_t m_size = 0;
+     uint32_t m_epoch = 0;
+     bool m_foreign = false;
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+index e212b88..1e96fe8 100644
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -366,6 +366,16 @@ namespace dxvk {
+     }
+     return m_bokeh->transferOwnership(Release != FALSE, Epoch) == VK_SUCCESS ? S_OK : E_FAIL;
+   }
++
++  HRESULT D3D11CommonTexture::QueueBokehReturn(UINT Epoch, UINT Token, PFN_ZLUDA_BOKEH_COMPLETE Complete) {
++    if (!m_bokeh || env::getEnvVar("ZLUDA_WINE_BOKEH_RETURN") != "1" || !Token || !Complete)
++      return E_INVALIDARG;
++    return m_bokeh->queueReturn(Epoch, Token, Complete) == VK_SUCCESS ? S_OK : E_FAIL;
++  }
++
++  HRESULT D3D11CommonTexture::CheckBokehReturn(UINT Epoch) {
++    return m_bokeh && m_bokeh->returned(Epoch) ? S_OK : E_FAIL;
++  }
+   
+   
+   VkDeviceSize D3D11CommonTexture::ComputeMappedOffset(UINT Subresource, UINT Plane, VkOffset3D Offset) const {
+@@ -1341,6 +1351,14 @@ namespace dxvk {
+     return m_texture->TransferBokehStage(Release, Epoch);
+   }
+ 
++  HRESULT STDMETHODCALLTYPE D3D11VkInteropSurface::QueueBokehReturn(UINT Epoch, UINT Token, PFN_ZLUDA_BOKEH_COMPLETE Complete) {
++    return m_texture->QueueBokehReturn(Epoch, Token, Complete);
++  }
++
++  HRESULT STDMETHODCALLTYPE D3D11VkInteropSurface::CheckBokehReturn(UINT Epoch) {
++    return m_texture->CheckBokehReturn(Epoch);
++  }
++
+   HRESULT STDMETHODCALLTYPE D3D11VkInteropSurface::GetVulkanImageInfo(
+           VkImage*              pHandle,
+           VkImageLayout*        pLayout,
+@@ -1639,6 +1657,12 @@ namespace dxvk {
+       return S_OK;
+     }
+ 
++    if (riid == __uuidof(IDXGIZludaBokehReturn) &&
++        env::getEnvVar("ZLUDA_WINE_BOKEH_RETURN") == "1") {
++      *ppvObject = ref(static_cast<IDXGIZludaBokehReturn*>(&m_interop));
++      return S_OK;
++    }
++
+     if (riid == __uuidof(IDXGIZludaBokehStage) &&
+         env::getEnvVar("ZLUDA_WINE_BOKEH_SHARE") == "1") {
+       *ppvObject = ref(static_cast<IDXGIZludaBokehStage*>(&m_interop));
+diff --git a/src/d3d11/d3d11_texture.h b/src/d3d11/d3d11_texture.h
+index 17c6627..62cc538 100644
+--- a/src/d3d11/d3d11_texture.h
++++ b/src/d3d11/d3d11_texture.h
+@@ -103,6 +103,8 @@ namespace dxvk {
+ 
+     HRESULT PrepareBokehStage(UINT Pitch, UINT Bytes, int* Fd, UINT* Pci, int* FlagFd = nullptr);
+     HRESULT TransferBokehStage(BOOL Release, UINT Epoch = 0);
++    HRESULT QueueBokehReturn(UINT Epoch, UINT Token, PFN_ZLUDA_BOKEH_COMPLETE Complete);
++    HRESULT CheckBokehReturn(UINT Epoch);
+     
+     /**
+      * \brief Retrieves resource interface
+@@ -717,7 +719,7 @@ namespace dxvk {
+    * Provides access to the underlying Vulkan
+    * texture to external Vulkan libraries.
+    */
+-  class D3D11VkInteropSurface : public IDXGIVkInteropSurface, public IDXGIZludaBokehStage, public IDXGIZludaBokehFlag {
++  class D3D11VkInteropSurface : public IDXGIVkInteropSurface, public IDXGIZludaBokehStage, public IDXGIZludaBokehFlag, public IDXGIZludaBokehReturn {
+     
+   public:
+     
+@@ -747,6 +749,8 @@ namespace dxvk {
+     HRESULT STDMETHODCALLTYPE TransferBokehStage(BOOL Release) override;
+     HRESULT STDMETHODCALLTYPE PrepareBokehFlag(UINT Pitch, UINT Bytes, int* PayloadFd, int* FlagFd, UINT* Pci) override;
+     HRESULT STDMETHODCALLTYPE TransferBokehFlag(BOOL Release, UINT Epoch) override;
++    HRESULT STDMETHODCALLTYPE QueueBokehReturn(UINT Epoch, UINT Token, PFN_ZLUDA_BOKEH_COMPLETE Complete) override;
++    HRESULT STDMETHODCALLTYPE CheckBokehReturn(UINT Epoch) override;
+ 
+   private:
+     
+diff --git a/src/dxgi/dxgi_interfaces.h b/src/dxgi/dxgi_interfaces.h
+index 9651a08..bf41cd4 100644
+--- a/src/dxgi/dxgi_interfaces.h
++++ b/src/dxgi/dxgi_interfaces.h
+@@ -273,6 +273,15 @@ IDXGIZludaBokehFlag : public IUnknown {
+   virtual HRESULT STDMETHODCALLTYPE TransferBokehFlag(BOOL Release, UINT Epoch) = 0;
+ };
+ 
++typedef HRESULT (STDMETHODCALLTYPE *PFN_ZLUDA_BOKEH_COMPLETE)(UINT Token);
++
++// Private Bokeh return ABI. The bridge has already validated this generation.
++MIDL_INTERFACE("05886f24-5a9e-40c5-b772-3ef1beb1f4e2")
++IDXGIZludaBokehReturn : public IUnknown {
++  virtual HRESULT STDMETHODCALLTYPE QueueBokehReturn(UINT Epoch, UINT Token, PFN_ZLUDA_BOKEH_COMPLETE Complete) = 0;
++  virtual HRESULT STDMETHODCALLTYPE CheckBokehReturn(UINT Epoch) = 0;
++};
++
+ MIDL_INTERFACE("5546cf8c-77e7-4341-b05d-8d4d5000e77d")
+ IDXGIVkInteropSurface : public IUnknown {
+   /**
+@@ -490,6 +499,7 @@ __CRT_UUID_DECL(IDXGIVkInteropDevice,      0xe2ef5fa5,0xdc21,0x4af7,0x90,0xc4,0x
+ __CRT_UUID_DECL(IDXGIVkInteropDevice1,     0xe2ef5fa5,0xdc21,0x4af7,0x90,0xc4,0xf6,0x7e,0xf6,0xa0,0x93,0x24);
+ __CRT_UUID_DECL(IDXGIZludaBokehStage, 0x222562e1,0x842e,0x48ed,0xa6,0x2c,0x70,0xd6,0x55,0x2b,0x59,0x4d);
+ __CRT_UUID_DECL(IDXGIZludaBokehFlag, 0xff17e3c2,0x8381,0x49ef,0x88,0x36,0x81,0x37,0xcf,0x38,0xad,0xa5);
++__CRT_UUID_DECL(IDXGIZludaBokehReturn, 0x05886f24,0x5a9e,0x40c5,0xb7,0x72,0x3e,0xf1,0xbe,0xb1,0xf4,0xe2);
+ __CRT_UUID_DECL(IDXGIVkInteropSurface,     0x5546cf8c,0x77e7,0x4341,0xb0,0x5d,0x8d,0x4d,0x50,0x00,0xe7,0x7d);
+ __CRT_UUID_DECL(IDXGIVkSurfaceFactory,     0x1e7895a1,0x1bc3,0x4f9c,0xa6,0x70,0x29,0x0a,0x4b,0xc9,0x58,0x1a);
+ __CRT_UUID_DECL(IDXGIVkSwapChain,          0xe4a9059e,0xb569,0x46ab,0x8d,0xe7,0x50,0x1b,0xd2,0xbc,0x7f,0x7a);
