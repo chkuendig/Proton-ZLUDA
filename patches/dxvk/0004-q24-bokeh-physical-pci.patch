@@ -1,0 +1,32 @@
+diff --git a/src/d3d11/d3d11_bokeh.h b/src/d3d11/d3d11_bokeh.h
+index 5488fda..1e394db 100644
+--- a/src/d3d11/d3d11_bokeh.h
++++ b/src/d3d11/d3d11_bokeh.h
+@@ -149,12 +149,23 @@ namespace dxvk {
+       VkPhysicalDeviceProperties2 adapter = {
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pci };
+       m_device->vki()->vkGetPhysicalDeviceProperties2(m_device->adapter()->handle(), &adapter);
+-      if (adapter.properties.vendorID != 0x1002 ||
+-          pci.pciDomain > 0xffff || pci.pciBus > 0xff ||
+-          pci.pciDevice > 0x1f || pci.pciFunction > 7)
++      // Wine can spoof the game-facing vendor ID. The bridge verifies the
++      // physical BDF against the active HIP device before importing the FDs.
++      if (pci.pciDomain > 0xffff || pci.pciBus > 0xff ||
++          pci.pciDevice > 0x1f || pci.pciFunction > 7) {
++        Logger::err(str::format("Bokeh pci.invalidBdf domain=", pci.pciDomain,
++          " bus=", pci.pciBus, " device=", pci.pciDevice, " function=", pci.pciFunction));
+         return false;
++      }
+       id = (pci.pciDomain << 16) | (pci.pciBus << 8) | (pci.pciDevice << 3) | pci.pciFunction;
+-      return id != 0;
++      if (!id) {
++        Logger::err("Bokeh pci.missingBdf");
++        return false;
++      }
++      Logger::info(str::format("Bokeh pci.bdf domain=", pci.pciDomain,
++        " bus=", pci.pciBus, " device=", pci.pciDevice, " function=", pci.pciFunction,
++        " packed=", id));
++      return true;
+     }
+ 
+     VkBuffer buffer() const { return m_buffer; }
