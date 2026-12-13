@@ -1,0 +1,23 @@
+diff --git a/src/d3d11/d3d11_bokeh.h b/src/d3d11/d3d11_bokeh.h
+index 5488fda..0dc7860 100644
+--- a/src/d3d11/d3d11_bokeh.h
++++ b/src/d3d11/d3d11_bokeh.h
+@@ -2,6 +2,7 @@
+ 
+ #include "../dxvk/dxvk_device.h"
+ #include "../util/log/log.h"
++#include "../util/util_env.h"
+ #include "../util/util_string.h"
+ 
+ #include <array>
+@@ -149,7 +150,9 @@ namespace dxvk {
+       VkPhysicalDeviceProperties2 adapter = {
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pci };
+       m_device->vki()->vkGetPhysicalDeviceProperties2(m_device->adapter()->handle(), &adapter);
+-      if (adapter.properties.vendorID != 0x1002 ||
++      const bool spoofedAmd = adapter.properties.vendorID == 0x10de &&
++        env::getEnvVar("WINE_HIDE_AMD_GPU") == "1";
++      if ((adapter.properties.vendorID != 0x1002 && !spoofedAmd) ||
+           pci.pciDomain > 0xffff || pci.pciBus > 0xff ||
+           pci.pciDevice > 0x1f || pci.pciFunction > 7)
+         return false;
