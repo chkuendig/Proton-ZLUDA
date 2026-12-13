@@ -62,10 +62,14 @@ jobs:
               args=(-f "$1/Makefile.in" SRCDIR="$1" CONTAINER=1 BUILD_NAME=Proton-ZLUDA INTERNAL_TOOL_NAME=Proton-ZLUDA SOURCE_DATE_EPOCH=1791559305 BASE_SOURCE_DATE_EPOCH=1791559305 -j3)
               make "${args[@]}" wine lsteamclient steamexe vrclient wineopenxr /work/build/dist/files/share/openxr/wineopenxr64.json
             ' bash "$GITHUB_WORKSPACE" 2>&1 | tee /work/output/BUILD.log
+      - name: Take ownership of the container-written outputs
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" /work/build/dist /work/ccache
       - name: Verify patched Wine sources and the exact B2c Wine file list
         run: python3 -B .github/package-q24-wine.py /work/build /work/output
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        if: steps.compiler-cache.outputs.cache-hit != 'true'
+        # Keep the compile even when packaging fails.
+        if: always() && steps.compiler-cache.outputs.cache-hit != 'true'
         with:
           path: /work/ccache
           key: wine-payload-v1-${{ github.sha }}
