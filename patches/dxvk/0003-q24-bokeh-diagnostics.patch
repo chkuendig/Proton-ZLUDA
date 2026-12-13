@@ -1,0 +1,314 @@
+diff --git a/src/d3d11/d3d11_bokeh.h b/src/d3d11/d3d11_bokeh.h
+index 13fee84..5488fda 100644
+--- a/src/d3d11/d3d11_bokeh.h
++++ b/src/d3d11/d3d11_bokeh.h
+@@ -1,6 +1,8 @@
+ #pragma once
+ 
+ #include "../dxvk/dxvk_device.h"
++#include "../util/log/log.h"
++#include "../util/util_string.h"
+ 
+ #include <array>
+ #include <memory>
+@@ -45,8 +47,15 @@ namespace dxvk {
+       if (!m_device->features().khrExternalMemoryFd ||
+           !m_device->features().extExternalMemoryDmaBuf ||
+           !m_device->features().extQueueFamilyForeign ||
+-          !vk->vkGetMemoryFdKHR)
++          !vk->vkGetMemoryFdKHR) {
++        Logger::err(str::format("Bokeh create.features bytes=", size,
++          " vk=", int32_t(VK_ERROR_FEATURE_NOT_PRESENT),
++          " externalMemoryFd=", m_device->features().khrExternalMemoryFd,
++          " dmaBuf=", m_device->features().extExternalMemoryDmaBuf,
++          " queueFamilyForeign=", m_device->features().extQueueFamilyForeign,
++          " getMemoryFd=", bool(vk->vkGetMemoryFdKHR)));
+         return VK_ERROR_FEATURE_NOT_PRESENT;
++      }
+ 
+       VkPhysicalDeviceExternalBufferInfo query = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO };
+       query.usage = usage;
+@@ -54,8 +63,13 @@ namespace dxvk {
+       VkExternalBufferProperties support = { VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES };
+       m_device->vki()->vkGetPhysicalDeviceExternalBufferProperties(m_device->adapter()->handle(), &query, &support);
+       if (!(support.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) ||
+-          !(support.externalMemoryProperties.compatibleHandleTypes & query.handleType))
++          !(support.externalMemoryProperties.compatibleHandleTypes & query.handleType)) {
++        Logger::err(str::format("Bokeh create.externalQuery bytes=", size,
++          " vk=", int32_t(VK_ERROR_FEATURE_NOT_PRESENT), " usage=", usage,
++          " externalFeatures=", support.externalMemoryProperties.externalMemoryFeatures,
++          " compatibleHandleTypes=", support.externalMemoryProperties.compatibleHandleTypes));
+         return VK_ERROR_FEATURE_NOT_PRESENT;
++      }
+ 
+       VkExternalMemoryBufferCreateInfo external = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
+       external.handleTypes = query.handleType;
+@@ -65,12 +79,16 @@ namespace dxvk {
+       buffer.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+       auto rc = vk->vkCreateBuffer(vk->device(), &buffer, nullptr, &m_buffer);
+       if (rc != VK_SUCCESS)
+-        return rc;
++        return logFailure("create.CreateBuffer", rc);
+ 
+       VkMemoryRequirements needs;
+       vk->vkGetBufferMemoryRequirements(vk->device(), m_buffer, &needs);
+-      if (needs.size != size || !needs.alignment || (65536u % needs.alignment))
++      if (needs.size != size || !needs.alignment || (65536u % needs.alignment)) {
++        Logger::err(str::format("Bokeh create.requirements bytes=", size,
++          " vk=", int32_t(VK_ERROR_FEATURE_NOT_PRESENT), " needs.size=", needs.size,
++          " alignment=", needs.alignment, " memoryTypeBits=", needs.memoryTypeBits));
+         return VK_ERROR_FEATURE_NOT_PRESENT;
++      }
+       const VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+         (size == FlagExtent ? VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) : 0u);
+@@ -84,8 +102,18 @@ namespace dxvk {
+             break;
+         }
+       }
+-      if (type == properties.memoryTypeCount)
++      if (type == properties.memoryTypeCount) {
++        Logger::err(str::format("Bokeh create.memoryType bytes=", size,
++          " vk=", int32_t(VK_ERROR_FEATURE_NOT_PRESENT), " memoryTypeBits=", needs.memoryTypeBits,
++          " requiredFlags=", required, " index=none"));
++        for (uint32_t i = 0; i < properties.memoryTypeCount; ++i)
++          Logger::info(str::format("Bokeh create.memoryTypeCandidate index=", i,
++            " flags=", properties.memoryTypes[i].propertyFlags));
+         return VK_ERROR_FEATURE_NOT_PRESENT;
++      }
++      Logger::info(str::format("Bokeh create.memoryType bytes=", size,
++        " memoryTypeBits=", needs.memoryTypeBits, " index=", type,
++        " flags=", properties.memoryTypes[type].propertyFlags));
+ 
+       VkMemoryDedicatedAllocateInfo dedicated = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
+       dedicated.buffer = m_buffer;
+@@ -95,23 +123,24 @@ namespace dxvk {
+       allocation.allocationSize = size;
+       allocation.memoryTypeIndex = type;
+       rc = vk->vkAllocateMemory(vk->device(), &allocation, nullptr, &m_memory);
+-      if (rc != VK_SUCCESS) return rc;
++      if (rc != VK_SUCCESS) return logFailure("create.AllocateMemory", rc);
+       rc = vk->vkBindBufferMemory(vk->device(), m_buffer, m_memory, 0);
+-      if (rc != VK_SUCCESS) return rc;
++      if (rc != VK_SUCCESS) return logFailure("create.BindBufferMemory", rc);
+ 
+       VkCommandPoolCreateInfo pool = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+       pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+       pool.queueFamilyIndex = m_device->queues().graphics.queueFamily;
+       rc = vk->vkCreateCommandPool(vk->device(), &pool, nullptr, &m_pool);
+-      if (rc != VK_SUCCESS) return rc;
++      if (rc != VK_SUCCESS) return logFailure("create.CreateCommandPool", rc);
+       VkCommandBufferAllocateInfo command = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+       command.commandPool = m_pool;
+       command.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+       command.commandBufferCount = 1;
+       rc = vk->vkAllocateCommandBuffers(vk->device(), &command, &m_command);
+-      if (rc != VK_SUCCESS) return rc;
++      if (rc != VK_SUCCESS) return logFailure("create.AllocateCommandBuffers", rc);
+       VkFenceCreateInfo fence = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+-      return vk->vkCreateFence(vk->device(), &fence, nullptr, &m_fence);
++      rc = vk->vkCreateFence(vk->device(), &fence, nullptr, &m_fence);
++      return rc == VK_SUCCESS ? rc : logFailure("create.CreateFence", rc);
+     }
+ 
+     bool pci(uint32_t& id) const {
+@@ -135,14 +164,15 @@ namespace dxvk {
+       VkMemoryGetFdInfoKHR info = { VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR };
+       info.memory = m_memory;
+       info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+-      return vk->vkGetMemoryFdKHR(vk->device(), &info, fd);
++      auto rc = vk->vkGetMemoryFdKHR(vk->device(), &info, fd);
++      return rc == VK_SUCCESS ? rc : logFailure("export.GetMemoryFd", rc);
+     }
+ 
+     VkResult prepareFlag() {
+       m_flag = std::make_unique<D3D11BokehBacking>(m_device);
+       auto rc = m_flag->create(VK_BUFFER_USAGE_TRANSFER_DST_BIT, FlagExtent);
+       if (rc != VK_SUCCESS)
+-        return rc;
++        return logFailure("prepareFlag.createFlagBacking", rc);
+ 
+       const auto vk = m_device->vkd();
+       VkSemaphoreTypeCreateInfo type = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
+@@ -150,23 +180,23 @@ namespace dxvk {
+       VkSemaphoreCreateInfo info = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type };
+       rc = vk->vkCreateSemaphore(vk->device(), &info, nullptr, &m_timeline);
+       if (rc != VK_SUCCESS)
+-        return rc;
++        return logFailure("prepareFlag.CreateTimelineSemaphore", rc);
+ 
+       // Initialize before exporting. No consumer may poll uninitialized memory.
+-      rc = m_flag->begin();
++      rc = m_flag->begin(true);
+       if (rc != VK_SUCCESS)
+         return rc;
+       vk->vkCmdFillBuffer(m_flag->m_command, m_flag->m_buffer, FlagOffset, 4, 0);
+       m_flag->barrier(m_flag->m_command, true);
+       rc = vk->vkEndCommandBuffer(m_flag->m_command);
+       if (rc != VK_SUCCESS)
+-        return rc;
++        return logFailure("prepareFlag.EndCommandBuffer", rc);
+ 
+       VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+       submit.commandBufferCount = 1;
+       submit.pCommandBuffers = &m_flag->m_command;
+       m_failed = true;
+-      rc = submitAndWait(&submit, 1, true);
++      rc = submitAndWait(&submit, 1, true, true);
+       if (rc != VK_SUCCESS)
+         return rc;
+       m_failed = false;
+@@ -249,14 +279,20 @@ namespace dxvk {
+     }
+ 
+   private:
+-    VkResult begin() {
++    VkResult logFailure(const char* stage, VkResult rc) const {
++      Logger::err(str::format("Bokeh ", stage, " bytes=", m_size, " vk=", int32_t(rc)));
++      return rc;
++    }
++
++    VkResult begin(bool preparingFlag = false) {
+       const auto vk = m_device->vkd();
+       auto rc = vk->vkResetCommandBuffer(m_command, 0);
+       if (rc != VK_SUCCESS)
+-        return rc;
++        return preparingFlag ? logFailure("prepareFlag.ResetCommandBuffer", rc) : rc;
+       VkCommandBufferBeginInfo info = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+       info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+-      return vk->vkBeginCommandBuffer(m_command, &info);
++      rc = vk->vkBeginCommandBuffer(m_command, &info);
++      return preparingFlag && rc != VK_SUCCESS ? logFailure("prepareFlag.BeginCommandBuffer", rc) : rc;
+     }
+ 
+     void barrier(VkCommandBuffer command, bool release) {
+@@ -280,15 +316,22 @@ namespace dxvk {
+       return vk->vkWaitForFences(vk->device(), 1, &m_fence, VK_TRUE, 3000000000ull);
+     }
+ 
+-    VkResult submitAndWait(const VkSubmitInfo* submits, uint32_t count, bool wait) {
++    VkResult submitAndWait(const VkSubmitInfo* submits, uint32_t count, bool wait, bool preparingFlag = false) {
+       const auto vk = m_device->vkd();
+       auto rc = vk->vkResetFences(vk->device(), 1, &m_fence);
+       if (rc != VK_SUCCESS)
+-        return rc;
++        return preparingFlag ? logFailure("prepareFlag.ResetFences", rc) : rc;
+       m_device->lockSubmission();
+       rc = vk->vkQueueSubmit(m_device->queues().graphics.queueHandle, count, submits, m_fence);
+       m_device->unlockSubmission();
+-      return rc == VK_SUCCESS && wait ? waitFence() : rc;
++      if (rc != VK_SUCCESS)
++        return preparingFlag ? logFailure("prepareFlag.QueueSubmit", rc) : rc;
++      if (wait) {
++        rc = waitFence();
++        if (preparingFlag && rc != VK_SUCCESS)
++          return logFailure("prepareFlag.WaitForFences", rc);
++      }
++      return rc;
+     }
+ 
+     Rc<DxvkDevice> m_device;
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+index 84cd2d2..e212b88 100644
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -268,8 +268,10 @@ namespace dxvk {
+   D3D11CommonTexture::~D3D11CommonTexture() = default;
+ 
+   HRESULT D3D11CommonTexture::PrepareBokehStage(UINT Pitch, UINT Bytes, int* Fd, UINT* Pci, int* FlagFd) {
+-    if (!Fd || !Pci)
++    if (!Fd || !Pci) {
++      Logger::err("Bokeh PrepareBokehStage.arguments hr=E_POINTER");
+       return E_POINTER;
++    }
+     *Fd = -1;
+     if (FlagFd)
+       *FlagFd = -1;
+@@ -279,43 +281,78 @@ namespace dxvk {
+         m_desc.Usage != D3D11_USAGE_STAGING || m_desc.Width != 640 || m_desc.Height != 400 ||
+         m_desc.MipLevels != 1 || m_desc.ArraySize != 1 || m_desc.SampleDesc.Count != 1 ||
+         m_desc.BindFlags || m_desc.MiscFlags || m_buffers.size() != 1 ||
+-        Pitch != D3D11BokehBacking::Pitch || Bytes != D3D11BokehBacking::Bytes)
++        Pitch != D3D11BokehBacking::Pitch || Bytes != D3D11BokehBacking::Bytes) {
++      Logger::err(str::format("Bokeh PrepareBokehStage.descriptor hr=E_INVALIDARG",
++        " dimension=", m_dimension, " usage=", m_desc.Usage, " width=", m_desc.Width,
++        " height=", m_desc.Height, " mips=", m_desc.MipLevels, " array=", m_desc.ArraySize,
++        " samples=", m_desc.SampleDesc.Count, " bind=", m_desc.BindFlags, " misc=", m_desc.MiscFlags,
++        " buffers=", m_buffers.size(), " pitch=", Pitch, " bytes=", Bytes));
+       return E_INVALIDARG;
++    }
+ 
+     const auto layout = GetSubresourceLayout(VK_IMAGE_ASPECT_COLOR_BIT, 0);
+     const auto format = GetPackedFormat();
+     if (layout.Offset || layout.RowPitch != Pitch || layout.Size != Bytes ||
+         (format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_UINT &&
+          format != VK_FORMAT_B8G8R8A8_UNORM && format != VK_FORMAT_B8G8R8A8_SRGB &&
+-         format != VK_FORMAT_R8G8B8A8_SRGB))
++         format != VK_FORMAT_R8G8B8A8_SRGB)) {
++      Logger::err(str::format("Bokeh PrepareBokehStage.layout hr=DXGI_ERROR_UNSUPPORTED",
++        " offset=", layout.Offset, " pitch=", layout.RowPitch, " bytes=", layout.Size, " format=", format));
+       return DXGI_ERROR_UNSUPPORTED;
++    }
+ 
+     auto device = m_device->GetDXVKDevice();
+     auto candidate = std::make_unique<D3D11BokehBacking>(device);
+-    if (!candidate->pci(*Pci))
++    if (!candidate->pci(*Pci)) {
++      Logger::err("Bokeh PrepareBokehStage.pci hr=DXGI_ERROR_UNSUPPORTED");
+       return DXGI_ERROR_UNSUPPORTED;
++    }
+     // Use the same producer declarations as the ordinary packed staging copy.
+     auto info = m_buffers[0].buffer->info();
+-    if (candidate->create(info.usage) != VK_SUCCESS)
++    auto rc = candidate->create(info.usage);
++    if (rc != VK_SUCCESS) {
++      Logger::err(str::format("Bokeh PrepareBokehStage.createPayload vk=", int32_t(rc)));
+       return DXGI_ERROR_UNSUPPORTED;
++    }
+ 
++    const char* stage = "importBuffer";
+     try {
+       DxvkBufferImportInfo wrapped;
+       wrapped.buffer = candidate->buffer();
+       auto buffer = device->importBuffer(info, wrapped,
+         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+-      if (!buffer || (FlagFd && candidate->prepareFlag() != VK_SUCCESS))
++      if (!buffer) {
++        Logger::err("Bokeh PrepareBokehStage.importBuffer null_buffer hr=DXGI_ERROR_UNSUPPORTED");
++        return DXGI_ERROR_UNSUPPORTED;
++      }
++      stage = "prepareFlag";
++      if (FlagFd && (rc = candidate->prepareFlag()) != VK_SUCCESS) {
++        Logger::err(str::format("Bokeh PrepareBokehStage.prepareFlag vk=", int32_t(rc)));
++        return DXGI_ERROR_UNSUPPORTED;
++      }
++      stage = "exportPayload";
++      rc = candidate->exportFd(Fd);
++      if (rc != VK_SUCCESS) {
++        Logger::err(str::format("Bokeh PrepareBokehStage.exportPayload vk=", int32_t(rc), " fd=", *Fd));
+         return DXGI_ERROR_UNSUPPORTED;
+-      if (candidate->exportFd(Fd) != VK_SUCCESS ||
+-          (FlagFd && candidate->exportFlagFd(FlagFd) != VK_SUCCESS))
++      }
++      stage = "exportFlag";
++      if (FlagFd && (rc = candidate->exportFlagFd(FlagFd)) != VK_SUCCESS) {
++        Logger::err(str::format("Bokeh PrepareBokehStage.exportFlag vk=", int32_t(rc), " fd=", *FlagFd));
+         return DXGI_ERROR_UNSUPPORTED;
+-      if (*Fd < 3 || (FlagFd && *FlagFd < 3))
++      }
++      if (*Fd < 3 || (FlagFd && *FlagFd < 3)) {
++        Logger::err(str::format("Bokeh PrepareBokehStage.descriptors hr=E_FAIL",
++          " payload_fd=", *Fd, " flag_fd=", FlagFd ? *FlagFd : -1, " pci=", *Pci));
+         return E_FAIL;
++      }
++      stage = "installBacking";
+       m_buffers[0].buffer = std::move(buffer);
+       m_buffers[0].slice = m_buffers[0].buffer->storage();
+       m_bokeh = std::move(candidate);
+       return S_OK;
+-    } catch (const DxvkError&) {
++    } catch (const DxvkError& error) {
++      Logger::err(str::format("Bokeh PrepareBokehStage.", stage, " hr=E_FAIL detail=", error.message()));
+       return E_FAIL;
+     }
+   }
