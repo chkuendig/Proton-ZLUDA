@@ -1967,6 +1967,15 @@ class Session:
             ensure_physx(self.env)
         if appid == '17410':
             binaries = Path(self.env['STEAM_COMPAT_INSTALL_PATH']) / 'Binaries'
+            if (self.env.get('SteamDeck') == '1' and self.env.get('PROTON_ENABLE_ZLUDA') == '1'
+                    and self.env.get('WINE_HIDE_AMD_GPU') == '1' and len(argv) > 2
+                    and Path(argv[2].replace('\\', '/')).name.lower() == 'mirrorsedge.exe'
+                    and not self.env.get('DXVK_CONFIG_FILE') and not (binaries / 'dxvk.conf').is_file()
+                    and not Path('dxvk.conf').is_file()):
+                # The game's AppCompat table rates 10de:0191 at tier 4, which enables enhanced PhysX.
+                options = {entry.partition('=')[0].strip() for entry in self.env.get('DXVK_CONFIG', '').split(';')}
+                if options.isdisjoint({'d3d9.customDeviceId', 'd3d9.customVendorId'}):
+                    append_to_env_str(self.env, 'DXVK_CONFIG', 'd3d9.customDeviceId=0191', ';')
             system_core = Path(g_compatdata.prefix_dir) / (
                 'drive_c/Program Files (x86)/NVIDIA Corporation/PhysX/Engine/v2.8.0/PhysXCore.dll')
             for name in ('PhysXCore.dll', 'PhysXDevice.dll', 'PhysXLocal'):

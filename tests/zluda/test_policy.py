@@ -216,6 +216,42 @@ class Policy(unittest.TestCase):
                     self.assertEqual({name: (binaries / name).read_bytes() for name in files}, files)
                     self.assertFalse(list(binaries.glob('*.bak')))
 
+    def test_mirror_defaults_deck_adapter_for_enhanced_physx(self):
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(policy, 'log'), \
+             mock.patch.object(policy, 'ensure_physx'), \
+             mock.patch.object(policy, 'g_compatdata', SimpleNamespace(prefix_dir=temporary), create=True):
+            game = Path(temporary) / 'Binaries'
+            game.mkdir()
+            base = {'SteamAppId': '17410', 'SteamDeck': '1', 'PROTON_ENABLE_ZLUDA': '1',
+                    'WINE_HIDE_AMD_GPU': '1', 'STEAM_COMPAT_INSTALL_PATH': temporary}
+            launch = ['proton', 'run', str(game / 'MirrorsEdge.exe')]
+            mode = 'd3d9.customDeviceId=0191'
+            env = dict(base, DXVK_CONFIG='d3d9.maxAvailableMemory=2048')
+            for _ in range(2):
+                policy.Session.prepare_zluda_title(SimpleNamespace(env=env), launch)
+            self.assertEqual(env['DXVK_CONFIG'], 'd3d9.maxAvailableMemory=2048;' + mode)
+
+            for overrides, executable in (
+                ({'SteamDeck': '0'}, 'MirrorsEdge.exe'),
+                ({'SteamAppId': '35140'}, 'MirrorsEdge.exe'),
+                ({'PROTON_ENABLE_ZLUDA': '0'}, 'MirrorsEdge.exe'),
+                ({'WINE_HIDE_AMD_GPU': '0'}, 'MirrorsEdge.exe'),
+                ({'DXVK_CONFIG': 'd3d9.customDeviceId = 2487'}, 'MirrorsEdge.exe'),
+                ({'DXVK_CONFIG': 'd3d9.customVendorId = 1002'}, 'MirrorsEdge.exe'),
+                ({'DXVK_CONFIG_FILE': 'my-dxvk.conf'}, 'MirrorsEdge.exe'),
+                ({}, 'iscriptevaluator.exe'),
+            ):
+                with self.subTest(overrides=overrides, executable=executable):
+                    env = dict(base, **overrides)
+                    policy.Session.prepare_zluda_title(SimpleNamespace(env=env),
+                                                       [*launch[:2], str(game / executable)])
+                    self.assertEqual(env.get('DXVK_CONFIG'), overrides.get('DXVK_CONFIG'))
+
+            (game / 'dxvk.conf').write_text('d3d9.customDeviceId = 2487\n')
+            env = dict(base)
+            policy.Session.prepare_zluda_title(SimpleNamespace(env=env), launch)
+            self.assertNotIn('DXVK_CONFIG', env)
+
     def test_bl2_keeps_launcher_swap_no_splash_and_no_esync(self):
         env = {'SteamAppId': '49520', 'PROTON_ENABLE_ZLUDA': '1'}
         with mock.patch.object(policy, 'game_setting', return_value='1'), \
