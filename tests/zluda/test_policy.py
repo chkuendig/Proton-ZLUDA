@@ -226,10 +226,11 @@ class Policy(unittest.TestCase):
                     'WINE_HIDE_AMD_GPU': '1', 'STEAM_COMPAT_INSTALL_PATH': temporary}
             launch = ['proton', 'run', str(game / 'MirrorsEdge.exe')]
             mode = 'd3d9.customDeviceId=0191'
-            env = dict(base, DXVK_CONFIG='d3d9.maxAvailableMemory=2048')
+            config = 'd3d9.maxAvailableMemory=2048;[Other.exe];d3d9.maxAvailableMemory=1024'
+            env = dict(base, DXVK_CONFIG=config)
             for _ in range(2):
                 policy.Session.prepare_zluda_title(SimpleNamespace(env=env), launch)
-            self.assertEqual(env['DXVK_CONFIG'], 'd3d9.maxAvailableMemory=2048;' + mode)
+            self.assertEqual(env['DXVK_CONFIG'], mode + ';' + config)
 
             for overrides, executable in (
                 ({'SteamDeck': '0'}, 'MirrorsEdge.exe'),

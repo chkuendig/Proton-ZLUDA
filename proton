@@ -1975,7 +1975,8 @@ class Session:
                 # The game's AppCompat table rates 10de:0191 at tier 4, which enables enhanced PhysX.
                 options = {entry.partition('=')[0].strip() for entry in self.env.get('DXVK_CONFIG', '').split(';')}
                 if options.isdisjoint({'d3d9.customDeviceId', 'd3d9.customVendorId'}):
-                    append_to_env_str(self.env, 'DXVK_CONFIG', 'd3d9.customDeviceId=0191', ';')
+                    # Keep the default outside any executable-specific user section.
+                    prepend_to_env_str(self.env, 'DXVK_CONFIG', 'd3d9.customDeviceId=0191', ';')
             system_core = Path(g_compatdata.prefix_dir) / (
                 'drive_c/Program Files (x86)/NVIDIA Corporation/PhysX/Engine/v2.8.0/PhysXCore.dll')
             for name in ('PhysXCore.dll', 'PhysXDevice.dll', 'PhysXLocal'):
