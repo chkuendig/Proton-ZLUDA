@@ -5,7 +5,6 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-  actions: read
 jobs:
   repro:
     runs-on: ubuntu-24.04
@@ -36,13 +35,6 @@ jobs:
         with:
           name: wow64-dr-repro
           path: repro
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        continue-on-error: true
-        with:
-          name: wow64-dr-repro
-          path: previous
-          run-id: 49483597803
-          github-token: ${{ github.token }}
       - name: Run the reproducer on Windows (WoW64 control)
         shell: pwsh
         run: |
@@ -53,18 +45,12 @@ jobs:
           $code = $LASTEXITCODE
           "exit=$code" | Tee-Object -Append -FilePath $log
           $codes = @()
-          for ($i = 1; $i -le 10; $i++) {
+          for ($i = 1; $i -le 20; $i++) {
             $out = & ./repro/wow64-dr-repro.exe 2>&1
             $codes += $LASTEXITCODE
             if ($LASTEXITCODE -ne 0) { "--- repeat $i" | Out-File -Append -Encoding utf8 $log; $out | Out-File -Append -Encoding utf8 $log }
           }
           "repeat exits: $($codes -join ' ')" | Tee-Object -Append -FilePath $log
-          if (Test-Path previous/wow64-dr-repro.exe) {
-            Get-FileHash previous/wow64-dr-repro.exe -Algorithm SHA256 | Format-List | Out-File -Append -Encoding utf8 $log
-            $prev = @()
-            for ($i = 1; $i -le 3; $i++) { & ./previous/wow64-dr-repro.exe *> $null; $prev += $LASTEXITCODE }
-            "previous build exits: $($prev -join ' ')" | Tee-Object -Append -FilePath $log
-          }
           if ($code -ne 0 -or ($codes | Where-Object { $_ -ne 0 })) { exit 1 }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()

@@ -49,9 +49,7 @@ static struct dr_state observed;
 static raise_fn pNtRaiseException;
 static CONTEXT *ro_page;
 static int setup_failed;
-static volatile LONG direct_active;
 static const char * volatile stage = "start";
-static void direct_resume(void);
 
 static void record_delivered( const CONTEXT *ctx )
 {
@@ -86,14 +84,6 @@ static LONG CALLBACK vectored_handler( EXCEPTION_POINTERS *ptrs )
         return EXCEPTION_CONTINUE_EXECUTION;
     case CASE_EXCEPTION:
         record_delivered( ctx );
-        if (direct_active)
-        {
-            stage = "direct handler";
-            /* Continue in a thunk that jumps back into act_direct_raise. */
-            direct_active = 0;
-            ctx->Eip = (DWORD)direct_resume;
-            ctx->Esp = (ctx->Esp - 256) & ~15;
-        }
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     return EXCEPTION_CONTINUE_SEARCH;
@@ -202,11 +192,13 @@ static void __attribute__((noinline)) act_naming_raise( int unused )
     __asm__ volatile ( "movl %0,%%fs:0" :: "r" (frame.prev) : "memory" );
 }
 
-/* NtRaiseException with a caller-built context. The handler continues into
- * direct_resume, which jumps back to the setjmp point. */
-static CONTEXT capture, raise_context;
+/* NtRaiseException with a caller-built context. It continues in
+ * direct_resume on a scratch stack, so the dispatcher never writes over live
+ * frames, and jumps back to the setjmp point. */
+static CONTEXT raise_context;
 static EXCEPTION_RECORD direct_record;
 static void *direct_jump[5];
+static DWORD resume_stack[4096] __attribute__((aligned(16)));
 
 static void direct_resume(void)
 {
@@ -217,8 +209,9 @@ static void direct_resume(void)
 static void __attribute__((noinline)) act_direct_raise( int kind )
 {
     static volatile LONG read_only;
+    WORD cs, ss, ds, es, fs, gs;
     CONTEXT *ctx;
-    DWORD old;
+    DWORD old, flags;
     NTSTATUS status;
 
     read_only = kind == DIRECT_RO_REPLACE || kind == DIRECT_RO_NO_FLAG;
@@ -230,25 +223,31 @@ static void __attribute__((noinline)) act_direct_raise( int kind )
         return;
     }
 
-    RtlCaptureContext( &capture );
-    stage = "direct captured";
+    __asm__ volatile ( "movw %%cs,%0\n\tmovw %%ss,%1\n\tmovw %%ds,%2\n\tmovw %%es,%3\n\tmovw %%fs,%4\n\tmovw %%gs,%5"
+                       : "=m" (cs), "=m" (ss), "=m" (ds), "=m" (es), "=m" (fs), "=m" (gs) );
+    __asm__ volatile ( "pushfl\n\tpopl %0" : "=r" (flags) );
     ctx = read_only ? ro_page : &raise_context;
-    *ctx = capture;
+    memset( ctx, 0, sizeof(*ctx) );
     ctx->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS;
+    ctx->SegCs = cs;
+    ctx->SegSs = ss;
+    ctx->SegDs = ds;
+    ctx->SegEs = es;
+    ctx->SegFs = fs;
+    ctx->SegGs = gs;
+    ctx->EFlags = flags;
+    ctx->Eip = (DWORD)direct_resume;
+    ctx->Esp = (DWORD)(resume_stack + 4096) - 16;
     switch (kind)
     {
     case DIRECT_REPLACE:
     case DIRECT_RO_REPLACE:
         ctx->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
         ctx->Dr0 = (DWORD)&watch_b;
-        ctx->Dr1 = ctx->Dr2 = ctx->Dr3 = 0;
-        ctx->Dr6 = 0;
         ctx->Dr7 = WATCH_DR7;
         break;
     case DIRECT_CLEAR:
         ctx->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
-        ctx->Dr0 = ctx->Dr1 = ctx->Dr2 = ctx->Dr3 = 0;
-        ctx->Dr6 = ctx->Dr7 = 0;
         break;
     case DIRECT_NO_FLAG:
     case DIRECT_RO_NO_FLAG:
@@ -261,11 +260,9 @@ static void __attribute__((noinline)) act_direct_raise( int kind )
 
     memset( &direct_record, 0, sizeof(direct_record) );
     direct_record.ExceptionCode = CASE_EXCEPTION;
-    direct_record.ExceptionAddress = (void *)capture.Eip;
-    direct_active = 1;
+    direct_record.ExceptionAddress = (void *)ctx->Eip;
     stage = "direct raising";
     status = pNtRaiseException( &direct_record, ctx, TRUE );
-    direct_active = 0;
     printf( "  NtRaiseException returned %08lx\n", status );
     if (read_only) VirtualProtect( ro_page, 4096, PAGE_READWRITE, &old );
 }
