@@ -11,6 +11,9 @@ HERE = Path(__file__).resolve().parent
 tool, obj = [Path(arg).resolve() for arg in sys.argv[1:]]
 assert not (tool / 'proton_zluda.py').exists()
 assert not (tool / 'files/bin/winetricks').exists()
+ash_notices = tool / 'licenses/zluda-wine-cargo/ash-0.38.0+1.3.281'
+for name in ('LICENSE-APACHE', 'LICENSE-MIT'):
+    assert (ash_notices / name).stat().st_size > 0, ash_notices / name
 sys.path.insert(0, str(HERE.parents[1] / "make"))
 import zluda as checks
 

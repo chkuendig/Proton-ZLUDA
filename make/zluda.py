@@ -73,6 +73,16 @@ def notices(source, target):
             copy(path, target / path.relative_to(source))
 
 
+def cargo_notices(cargo, source, target):
+    metadata = json.loads(subprocess.check_output(
+        [str(cargo), 'metadata', '--locked', '--offline', '--format-version=1'], cwd=source))
+    for package in metadata['packages']:
+        root = Path(package['manifest_path']).parent
+        for path in root.iterdir():
+            if path.is_file() and any(word in path.name.lower() for word in ('license', 'copying', 'notice')):
+                copy(path, target / (package['name'] + '-' + package['version']) / path.name)
+
+
 def fetch(deps):
     downloads, sdk = deps / 'downloads', deps / 'sdk'
     downloads.mkdir(parents=True, exist_ok=True)
@@ -110,12 +120,7 @@ def native(deps, build, tool, source):
             copy(source / name, tool / 'licenses/zluda' / name)
     copy(HERE / 'zluda-deps.json', tool / 'licenses/zluda/dependencies.json')
     # Preserve dependency notices for statically linked Cargo/CMake components.
-    metadata = json.loads(subprocess.check_output([str(deps / 'rust/bin/cargo'), 'metadata', '--locked', '--offline', '--format-version=1'], cwd=source))
-    for package in metadata['packages']:
-        root = Path(package['manifest_path']).parent
-        for path in root.iterdir():
-            if path.is_file() and any(word in path.name.lower() for word in ('license', 'copying', 'notice')):
-                copy(path, tool / 'licenses/zluda-cargo' / (package['name'] + '-' + package['version']) / path.name)
+    cargo_notices(deps / 'rust/bin/cargo', source, tool / 'licenses/zluda-cargo')
     notices(source / 'ext/HiGHS', tool / 'licenses/HiGHS')
     notices(source / 'ext/llvm-project/llvm', tool / 'licenses/llvm')
     notices(source / 'ext/llvm-project/lld', tool / 'licenses/lld')
@@ -130,7 +135,7 @@ def stub_sources(source, expected):
     return actual
 
 
-def bridge(build, tool, source, wine_source, wine_build):
+def bridge(build, tool, source, wine_source, wine_build, cargo):
     (tool / 'proton_zluda.py').unlink(missing_ok=True)
     cuda = tool / 'files/lib/wine-cuda'
     sources = stub_sources(wine_source, VALVE_STUB_SOURCES)
@@ -161,6 +166,7 @@ def bridge(build, tool, source, wine_source, wine_build):
         if path.name.lower() in {'nvcuda.dll', 'nvcuda.so', 'nvcuda.dll.so', 'libcuda.so', 'libcuda.so.1'}:
             path.unlink()
     notices(source, tool / 'licenses/zluda-wine')
+    cargo_notices(cargo, source / 'wine/zluda_wine', tool / 'licenses/zluda-wine-cargo')
 
 
 if __name__ == '__main__':
