@@ -1,4 +1,5 @@
 name: Build a diagnostic Wine that logs the 32-bit process exit caller
+# Only wow64.dll may change: ntdll sources also feed the x86_64 ntdll.dll, whose debug link covers source checksums.
 # Diagnostic only, never shipped: the patch lives outside patches/wine and is copied in for one build.
 on:
   push:
@@ -97,17 +98,16 @@ jobs:
         with:
           path: /work/ccache
           key: bureau-exit-diagnostic-v1-${{ github.sha }}
-      - name: Check that only the two diagnostic files changed
+      - name: Check that only wow64.dll changed
         run: |
           set -euo pipefail
           grep -q 'Only the i386 Unix backend maintains this debug register cache' /work/build/src-wine/dlls/ntdll/signal_i386.c
-          grep -q 'exit diag status' /work/build/src-wine/dlls/ntdll/signal_i386.c
-          grep -q 'DIAG_EXIT_CALLER( status );' /work/build/src-wine/dlls/ntdll/loader.c
           grep -q 'exit diag handle' /work/build/src-wine/dlls/wow64/process.c
           diff <(sort -k2 /work/output/DIST-fixed.sha256) <(sort -k2 /work/output/DIST-diagnostic.sha256) > /work/output/DIST-CHANGES.diff || true
           cat /work/output/DIST-CHANGES.diff
           changed=$(grep '^>' /work/output/DIST-CHANGES.diff | awk '{print $3}' | sort -u | tr '\n' ' ')
-          test "$changed" = "./$NTDLL ./$WOW64 "
+          test "$changed" = "./$WOW64 "
+          cmp /work/output/fixed/ntdll.dll /work/output/diagnostic/ntdll.dll
           cp "$DIAG" /work/output/
           (cd /work/output && sha256sum fixed/* diagnostic/* "$(basename "$DIAG")") | tee /work/output/SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
