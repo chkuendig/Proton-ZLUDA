@@ -5,9 +5,6 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: wow64-debug-registers-${{ github.ref }}
-  cancel-in-progress: false
 jobs:
   repro:
     runs-on: ubuntu-24.04
@@ -55,6 +52,9 @@ jobs:
           retention-days: 14
   wine:
     runs-on: ubuntu-24.04
+    concurrency:
+      group: wow64-debug-registers-wine-${{ github.ref }}
+      cancel-in-progress: false
     timeout-minutes: 240
     env:
       SDK: registry.gitlab.steamos.cloud/proton/steamrt4/sdk/x86_64@sha256:97526b794ce1a9bed5f891084462260b3a02399569f7438a3a57b5a253001db9

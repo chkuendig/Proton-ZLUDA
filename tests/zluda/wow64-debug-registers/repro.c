@@ -49,6 +49,8 @@ static struct dr_state observed;
 static raise_fn pNtRaiseException;
 static CONTEXT *ro_page;
 static int setup_failed;
+static volatile LONG direct_active;
+static void direct_resume(void);
 
 static void record_delivered( const CONTEXT *ctx )
 {
@@ -83,6 +85,13 @@ static LONG CALLBACK vectored_handler( EXCEPTION_POINTERS *ptrs )
         return EXCEPTION_CONTINUE_EXECUTION;
     case CASE_EXCEPTION:
         record_delivered( ctx );
+        if (direct_active)
+        {
+            /* Continue in a thunk that jumps back into act_direct_raise. */
+            direct_active = 0;
+            ctx->Eip = (DWORD)direct_resume;
+            ctx->Esp = (ctx->Esp - 256) & ~15;
+        }
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     return EXCEPTION_CONTINUE_SEARCH;
@@ -178,30 +187,33 @@ static void __attribute__((noinline)) act_naming_raise( int unused )
     __asm__ volatile ( "movl %0,%%fs:0" :: "r" (frame.prev) : "memory" );
 }
 
-/* NtRaiseException with a caller-built context. The handler continues, which
- * resumes right after RtlCaptureContext with resumed set. */
+/* NtRaiseException with a caller-built context. The handler continues into
+ * direct_resume, which jumps back to the setjmp point. */
 static CONTEXT capture, raise_context;
 static EXCEPTION_RECORD direct_record;
-static volatile LONG resumed, direct_kind;
+static void *direct_jump[5];
+
+static void direct_resume(void)
+{
+    __builtin_longjmp( direct_jump, 1 );
+}
 
 static void __attribute__((noinline)) act_direct_raise( int kind )
 {
+    static volatile LONG read_only;
     CONTEXT *ctx;
     DWORD old;
     NTSTATUS status;
 
-    direct_kind = kind;
-    resumed = 0;
-    RtlCaptureContext( &capture );
-    if (resumed)
+    read_only = kind == DIRECT_RO_REPLACE || kind == DIRECT_RO_NO_FLAG;
+    if (__builtin_setjmp( direct_jump ))
     {
-        if (direct_kind == DIRECT_RO_REPLACE || direct_kind == DIRECT_RO_NO_FLAG)
-            VirtualProtect( ro_page, 4096, PAGE_READWRITE, &old );
+        if (read_only) VirtualProtect( ro_page, 4096, PAGE_READWRITE, &old );
         return;
     }
-    resumed = 1;
 
-    ctx = (kind == DIRECT_RO_REPLACE || kind == DIRECT_RO_NO_FLAG) ? ro_page : &raise_context;
+    RtlCaptureContext( &capture );
+    ctx = read_only ? ro_page : &raise_context;
     *ctx = capture;
     ctx->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS;
     switch (kind)
@@ -226,14 +238,16 @@ static void __attribute__((noinline)) act_direct_raise( int kind )
         ctx->Dr7 = POISON_DR7;
         break;
     }
-    if (ctx == ro_page) VirtualProtect( ro_page, 4096, PAGE_READONLY, &old );
+    if (read_only) VirtualProtect( ro_page, 4096, PAGE_READONLY, &old );
 
     memset( &direct_record, 0, sizeof(direct_record) );
     direct_record.ExceptionCode = CASE_EXCEPTION;
     direct_record.ExceptionAddress = (void *)capture.Eip;
+    direct_active = 1;
     status = pNtRaiseException( &direct_record, ctx, TRUE );
+    direct_active = 0;
     printf( "  NtRaiseException returned %08lx\n", status );
-    if (ctx == ro_page) VirtualProtect( ro_page, 4096, PAGE_READWRITE, &old );
+    if (read_only) VirtualProtect( ro_page, 4096, PAGE_READWRITE, &old );
 }
 
 struct test_case
