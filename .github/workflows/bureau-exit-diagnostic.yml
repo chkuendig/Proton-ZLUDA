@@ -1,0 +1,122 @@
+name: Build a diagnostic Wine that logs the 32-bit process exit caller
+# Diagnostic only, never shipped: the patch lives outside patches/wine and is copied in for one build.
+on:
+  push:
+    branches: [ci/bureau-exit-diagnostic-20261215]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  wine:
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: bureau-exit-diagnostic-${{ github.ref }}
+      cancel-in-progress: false
+    timeout-minutes: 240
+    env:
+      SDK: registry.gitlab.steamos.cloud/proton/steamrt4/sdk/x86_64@sha256:97526b794ce1a9bed5f891084462260b3a02399569f7438a3a57b5a253001db9
+      GIT_LFS_SKIP_SMUDGE: '1'
+      DIAG: diagnostics/bureau-exit/0099-diagnostic-log-process-exit-caller.patch
+      NTDLL: files/lib/wine/i386-windows/ntdll.dll
+      WOW64: files/lib/wine/x86_64-windows/wow64.dll
+      FIXED_NTDLL_SHA256: bd6343777c7279f0e895434ff2c7a0114766e61b80486980174f17aba91e284d
+    steps:
+      - name: Allow room for the SteamRT SDK and Wine objects
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache /usr/local/share/boost
+          docker image prune --all --force
+          sudo install -d -o "$USER" /work /work/build /work/output /work/ccache
+          df -h / /work
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the Wine build dependencies
+        run: |
+          git submodule update --init --recursive --depth=1 --filter=blob:none --jobs=3 -- \
+            wine gst-orc gstreamer graphene ffmpeg openfst kaldi vosk-api piper vkd3d \
+            Vulkan-Headers SPIRV-Headers OpenXR-SDK openvr
+          test "$(git ls-tree HEAD wine | awk '{print $3}')" = e60892cc2398b0a83c332a2078c7b85e47bdb42b
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: piper-cache
+        with:
+          path: /work/piper-downloads
+          key: piper-downloads-v1-${{ hashFiles('.github/piper-downloads.json') }}
+      - name: Verify Piper ExternalProject archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/piper-downloads.py prepare /work/piper-downloads piper
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /work/ccache
+          key: bureau-exit-diagnostic-v1-${{ github.sha }}
+          restore-keys: |
+            bureau-exit-diagnostic-v1-
+            wow64-debug-registers-v1-
+            wine-payload-v1-
+            zluda-make-v1-
+      - name: Build Wine with the accepted debug-register fix only
+        run: |
+          set -euo pipefail
+          docker pull "$SDK"
+          docker run --rm --cpus=3 --memory=10g \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v /work:/work \
+            -w /work/build -e CCACHE_DIR=/work/ccache "$SDK" bash -euo pipefail -c '
+              git config --global --add safe.directory "*"
+              ccache --max-size=4G
+              make -f "$1/Makefile.in" SRCDIR="$1" CONTAINER=1 BUILD_NAME=Proton-ZLUDA INTERNAL_TOOL_NAME=Proton-ZLUDA \
+                SOURCE_DATE_EPOCH=1791559305 BASE_SOURCE_DATE_EPOCH=1791559305 -j3 wine
+            ' bash "$GITHUB_WORKSPACE" 2>&1 | tee /work/output/BUILD-fixed.log
+          sudo chown -R "$(id -u):$(id -g)" /work/build /work/ccache /work/output
+          (cd /work/build/dist && find . -type f -print0 | sort -z | xargs -0 sha256sum) > /work/output/DIST-fixed.sha256
+          install -D "/work/build/dist/$NTDLL" /work/output/fixed/ntdll.dll
+          install -D "/work/build/dist/$WOW64" /work/output/fixed/wow64.dll
+          # Reproducibility check against the accepted fix build (run 49485619847); recorded, not fatal.
+          if test "$(sha256sum /work/output/fixed/ntdll.dll | cut -d' ' -f1)" = "$FIXED_NTDLL_SHA256"; then
+            echo "FIXED_NTDLL_REPRODUCED" | tee /work/output/DIST-FIXED-NTDLL-CHECK.txt
+          else
+            echo "FIXED_NTDLL_DIFFERS" | tee /work/output/DIST-FIXED-NTDLL-CHECK.txt
+          fi
+      - name: Rebuild with the diagnostic patch (never shipped; copied in for this build only)
+        run: |
+          set -euo pipefail
+          cp "$DIAG" patches/wine/
+          docker run --rm --cpus=3 --memory=10g \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v /work:/work \
+            -w /work/build -e CCACHE_DIR=/work/ccache "$SDK" bash -euo pipefail -c '
+              git config --global --add safe.directory "*"
+              make -f "$1/Makefile.in" SRCDIR="$1" CONTAINER=1 BUILD_NAME=Proton-ZLUDA INTERNAL_TOOL_NAME=Proton-ZLUDA \
+                SOURCE_DATE_EPOCH=1791559305 BASE_SOURCE_DATE_EPOCH=1791559305 -j3 wine
+            ' bash "$GITHUB_WORKSPACE" 2>&1 | tee /work/output/BUILD-diagnostic.log
+          sudo chown -R "$(id -u):$(id -g)" /work/build /work/ccache /work/output
+          (cd /work/build/dist && find . -type f -print0 | sort -z | xargs -0 sha256sum) > /work/output/DIST-diagnostic.sha256
+          install -D "/work/build/dist/$NTDLL" /work/output/diagnostic/ntdll.dll
+          install -D "/work/build/dist/$WOW64" /work/output/diagnostic/wow64.dll
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: always()
+        with:
+          path: /work/ccache
+          key: bureau-exit-diagnostic-v1-${{ github.sha }}
+      - name: Check that only the two diagnostic files changed
+        run: |
+          set -euo pipefail
+          grep -q 'Only the i386 Unix backend maintains this debug register cache' /work/build/src-wine/dlls/ntdll/signal_i386.c
+          grep -q 'exit diag status' /work/build/src-wine/dlls/ntdll/loader.c
+          grep -q 'exit diag handle' /work/build/src-wine/dlls/wow64/process.c
+          diff <(sort -k2 /work/output/DIST-fixed.sha256) <(sort -k2 /work/output/DIST-diagnostic.sha256) > /work/output/DIST-CHANGES.diff || true
+          cat /work/output/DIST-CHANGES.diff
+          changed=$(grep '^>' /work/output/DIST-CHANGES.diff | awk '{print $3}' | sort -u | tr '\n' ' ')
+          test "$changed" = "./$NTDLL ./$WOW64 "
+          cp "$DIAG" /work/output/
+          (cd /work/output && sha256sum fixed/* diagnostic/* "$(basename "$DIAG")") | tee /work/output/SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: bureau-exit-diagnostic
+          path: |
+            /work/output/fixed/
+            /work/output/diagnostic/
+            /work/output/*.patch
+            /work/output/SHA256SUMS
+            /work/output/DIST-*
+          retention-days: 14

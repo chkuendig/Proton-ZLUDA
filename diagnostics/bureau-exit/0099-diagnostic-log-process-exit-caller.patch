@@ -1,0 +1,81 @@
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4119,11 +4119,51 @@
+ }
+ 
+ 
++#ifdef __i386__
++/* Diagnostic only: is this 32-bit range committed and readable? */
++static BOOL diag_readable( const void *ptr, SIZE_T size )
++{
++    MEMORY_BASIC_INFORMATION info;
++
++    if (NtQueryVirtualMemory( NtCurrentProcess(), ptr, MemoryBasicInformation, &info, sizeof(info), NULL ))
++        return FALSE;
++    if (info.State != MEM_COMMIT || !info.Protect || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
++        return FALSE;
++    return (const char *)ptr + size <= (const char *)info.BaseAddress + info.RegionSize;
++}
++
++/* Diagnostic only: log who exits the process, with frame and stack words for module mapping. */
++static void __attribute__((noinline)) diag_exit_caller( DWORD status, void *ret, DWORD *frame )
++{
++    DWORD chain[8] = {0}, words[16] = {0};
++    DWORD *fp = frame, *stack = frame;
++    unsigned int i;
++
++    for (i = 0; i < 8 && diag_readable( fp, 2 * sizeof(DWORD) ); i++)
++    {
++        DWORD *next = (DWORD *)fp[0];
++        chain[i] = fp[1];
++        if (next <= fp) break;
++        fp = next;
++    }
++    for (i = 0; i < 16 && diag_readable( stack + i, sizeof(DWORD) ); i++) words[i] = stack[i];
++    ERR( "exit diag status %#lx tid %04lx ret %p ebp %p chain %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx "
++         "stack %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx\n",
++         status, GetCurrentThreadId(), ret, frame,
++         chain[0], chain[1], chain[2], chain[3], chain[4], chain[5], chain[6], chain[7],
++         words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7],
++         words[8], words[9], words[10], words[11], words[12], words[13], words[14], words[15] );
++}
++#endif
++
+ /******************************************************************
+  *		RtlExitUserProcess (NTDLL.@)
+  */
+ void WINAPI RtlExitUserProcess( DWORD status )
+ {
++#ifdef __i386__
++    diag_exit_caller( status, __builtin_return_address(0), __builtin_frame_address(0) );
++#endif
+     RtlEnterCriticalSection( &loader_section );
+     RtlAcquirePebLock();
+     NtTerminateProcess( 0, status );
+diff --git a/dlls/wow64/process.c b/dlls/wow64/process.c
+--- a/dlls/wow64/process.c
++++ b/dlls/wow64/process.c
+@@ -1171,6 +1171,22 @@
+ 
+     NTSTATUS status;
+ 
++    /* Diagnostic only: log the 32-bit caller of a self-termination. */
++    if (current_machine == IMAGE_FILE_MACHINE_I386 && (!handle || handle == GetCurrentProcess()))
++    {
++        I386_CONTEXT ctx = { CONTEXT_I386_CONTROL };
++        MEMORY_BASIC_INFORMATION info;
++        ULONG ret = 0;
++
++        RtlWow64GetThreadContext( GetCurrentThread(), &ctx );
++        if (!NtQueryVirtualMemory( GetCurrentProcess(), ULongToPtr( ctx.Esp ), MemoryBasicInformation,
++                                   &info, sizeof(info), NULL ) &&
++            info.State == MEM_COMMIT && info.Protect && !(info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
++            (ULONG_PTR)ctx.Esp + sizeof(ULONG) <= (ULONG_PTR)info.BaseAddress + info.RegionSize)
++            ret = *(ULONG *)ULongToPtr( ctx.Esp );
++        ERR( "exit diag handle %p status %#lx tid %04lx eip %08lx esp %08lx ebp %08lx ret %08lx\n",
++             handle, exit_code, GetCurrentThreadId(), ctx.Eip, ctx.Esp, ctx.Ebp, ret );
++    }
+     if (!handle && pBTCpuProcessTerm) pBTCpuProcessTerm( handle, FALSE, 0 );
+     status = NtTerminateProcess( handle, exit_code );
+     if (!handle && pBTCpuProcessTerm) pBTCpuProcessTerm( handle, TRUE, status );
