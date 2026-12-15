@@ -1634,10 +1634,12 @@ fex_application_profiles = {
     }
 }
 
-ZLUDA_TITLES = {'200260', '209000', '8190', '17410', '208650', '35140', '50130', '49520'}
-PE32_TITLES = {'200260', '209000', '8190', '17410', '35140', '50130', '49520'}
+ZLUDA_TITLES = {'200260', '209000', '8190', '17410', '19680', '208650', '35140', '50130', '49520'}
+PE32_TITLES = {'200260', '209000', '8190', '17410', '19680', '35140', '50130', '49520'}
 PHYSX_URL = 'https://us.download.nvidia.com/Windows/9.23.1019/PhysX_9.23.1019_SystemSoftware.exe'
 PHYSX_SHA256 = '9b42b84e881769d681e09f62a1b51532616b2e6a2d5d99d0ccae6eb5fbbc208c'
+ALICE2_CORE = Path('drive_c/Program Files (x86)/NVIDIA Corporation/PhysX/Engine/5182B3C9EFEC/PhysXCore.dll')
+ALICE2_CORE_SHA256 = '3824e4825f75d0467043dd07451b5d1bfd9283f32be295af5c84b472c7ace6b5'
 
 
 def game_setting():
@@ -1669,7 +1671,8 @@ def early_title_policy(env, verb):
         env.setdefault('PROTON_ENABLE_ZLUDA', game_setting())
         if env.get("PROTON_ENABLE_ZLUDA") == "1" and appid in PE32_TITLES:
             env['PROTON_USE_WOW64'] = '1'
-    if env.get("PROTON_ENABLE_ZLUDA") == "1":
+    # Alice only gets the NVIDIA adapter defaults after its required core is verified.
+    if env.get("PROTON_ENABLE_ZLUDA") == "1" and appid != '19680':
         env['PROTON_FORCE_NVAPI'] = '1'
         env['DXVK_NVAPI_ALLOW_OTHER_DRIVERS'] = '1'
         env['DXVK_ENABLE_NVAPI'] = '1'
@@ -1677,17 +1680,27 @@ def early_title_policy(env, verb):
         env['PROTON_NO_ESYNC'] = '1'
 
 
-def ensure_physx(env):
+def physx_core_matches(path, expected):
     try:
+        return hashlib.sha256(path.read_bytes()).hexdigest() == expected
+    except OSError:
+        return False
+
+
+def ensure_physx(env, *, required_core=None):
+    try:
+        if required_core is not None and physx_core_matches(*required_core):
+            return True
         helper_env = dict(env, LD_PRELOAD='')
         select_root(helper_env, g_proton.base_dir, bootstrap=True, ld_path_var=ld_path_var)
-        query = subprocess.run([g_proton.wine_bin, r'C:\windows\syswow64\reg.exe', 'query',
-                                r'HKLM\Software\AGEIA Technologies', '/v', 'PhysX Version', '/reg:32'],
-                               env=helper_env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               text=True, timeout=30)
-        version = query.stdout.partition('REG_DWORD')[2].split()
-        if version and int(version[0], 16) >= 9140702:
-            return
+        if required_core is None:
+            query = subprocess.run([g_proton.wine_bin, r'C:\windows\syswow64\reg.exe', 'query',
+                                    r'HKLM\Software\AGEIA Technologies', '/v', 'PhysX Version', '/reg:32'],
+                                   env=helper_env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   text=True, timeout=30)
+            version = query.stdout.partition('REG_DWORD')[2].split()
+            if version and int(version[0], 16) >= 9140702:
+                return True
         cache = (Path(env.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'proton-zluda/physx').resolve()
         cache.mkdir(parents=True, exist_ok=True)
         installer = cache / PHYSX_URL.rsplit('/', 1)[-1]
@@ -1712,8 +1725,12 @@ def ensure_physx(env):
             finally:
                 subprocess.run([g_proton.wineserver_bin, '-w'], env=helper_env, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, check=True, timeout=180)
+        if required_core is not None and not physx_core_matches(*required_core):
+            raise ValueError('PhysX installer did not provide the required core')
+        return True
     except Exception as error:
         log('PhysX setup failed; continuing launch with CPU PhysX: ' + str(error))
+        return False
 
 
 def configure_device(env):
@@ -1959,12 +1976,19 @@ class Session:
         if argv[1] not in ('run', 'waitforexitandrun'):
             return
         appid = self.env.get('SteamAppId', self.env.get('SteamGameId', ''))
+        game_executable = len(argv) > 2 and Path(argv[2].replace('\\', '/')).name.lower() != 'iscriptevaluator.exe'
         # These titles' Steam or bundled PhysX ships only native GPU machine code (no PTX).
         # ZLUDA needs PTX-capable PhysX System Software.
-        if (self.env.get('PROTON_ENABLE_ZLUDA') == '1' and appid in {'17410', '35140', '49520', '200260', '209000'}
-                and any(Path(exe.replace('\\', '/')).name.lower() != 'iscriptevaluator.exe'
-                        for exe in argv[2:3])):
-            ensure_physx(self.env)
+        if self.env.get('PROTON_ENABLE_ZLUDA') == '1':
+            if appid == '19680':
+                core = Path(g_compatdata.prefix_dir) / ALICE2_CORE
+                if game_executable and ensure_physx(self.env, required_core=(core, ALICE2_CORE_SHA256)):
+                    self.env['DXVK_NVAPI_DRIVER_VERSION'] = '99999'
+                    self.env['WINE_HIDE_AMD_GPU'] = '1'
+                else:
+                    self.env['PROTON_ENABLE_ZLUDA'] = '0'
+            elif game_executable and appid in {'17410', '35140', '49520', '200260', '209000'}:
+                ensure_physx(self.env)
         if appid == '17410':
             binaries = Path(self.env['STEAM_COMPAT_INSTALL_PATH']) / 'Binaries'
             if (self.env.get('SteamDeck') == '1' and self.env.get('PROTON_ENABLE_ZLUDA') == '1'

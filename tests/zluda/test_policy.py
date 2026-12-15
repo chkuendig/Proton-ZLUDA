@@ -36,6 +36,21 @@ class Policy(unittest.TestCase):
         self.assertNotIn('PROTON_ENABLE_ZLUDA', env)
         self.assertNotIn('PROTON_FORCE_NVAPI', env)
 
+    def test_alice_prepares_wow64_and_defers_adapter_spoofing(self):
+        self.assertIn('19680', policy.PE32_TITLES)
+        for app_key in ('SteamAppId', 'SteamGameId'):
+            with self.subTest(app_key=app_key):
+                env = {app_key: '19680'}
+                with mock.patch.object(policy, 'game_setting', return_value='1'):
+                    policy.early_title_policy(env, 'run')
+                self.assertEqual(env['PROTON_ENABLE_ZLUDA'], '1')
+                self.assertEqual(env['PROTON_USE_WOW64'], '1')
+                self.assertNotIn('PROTON_FORCE_NVAPI', env)
+                self.assertNotIn('WINE_HIDE_AMD_GPU', env)
+        env = {'SteamAppId': '19680', 'PROTON_ENABLE_ZLUDA': '0'}
+        policy.early_title_policy(env, 'run')
+        self.assertEqual(env, {'SteamAppId': '19680', 'PROTON_ENABLE_ZLUDA': '0'})
+
     def test_city_and_origins_get_pe32_cuda_and_physx_without_a_launcher_swap(self):
         with mock.patch.object(policy, 'game_setting', return_value='1'), \
              mock.patch.object(policy, 'ensure_physx') as setup:
@@ -366,6 +381,55 @@ class PhysX(unittest.TestCase):
                 policy.ensure_physx(self.env)
                 self.assertEqual(self.installer.call_count, int(version < 9140702))
 
+    def test_alice_installs_missing_core_even_with_newer_registered_physx(self):
+        self.env['SteamAppId'] = '19680'
+        self.query.stdout = '    PhysX Version    REG_DWORD    ' + hex(9260703) + '\n'
+        core = Path(self.env['WINEPREFIX']) / policy.ALICE2_CORE
+        core_bytes = b'Alice2 core fixture'
+        core_sha256 = hashlib.sha256(core_bytes).hexdigest()
+
+        def install_core(*_args, **_options):
+            core.parent.mkdir(parents=True)
+            core.write_bytes(core_bytes)
+
+        self.installer.side_effect = install_core
+        session = SimpleNamespace(env=self.env)
+        launch = ['proton', 'waitforexitandrun', 'AliceMadnessReturns.exe']
+        with mock.patch.object(policy, 'ALICE2_CORE_SHA256', core_sha256):
+            policy.Session.prepare_zluda_title(session, launch)
+            policy.Session.prepare_zluda_title(session, launch)
+        self.installer.assert_called_once()
+        self.waiter.assert_called_once()
+        self.assertEqual(self.env['PROTON_ENABLE_ZLUDA'], '1')
+        self.assertEqual(self.env['DXVK_NVAPI_DRIVER_VERSION'], '99999')
+        self.assertEqual(self.env['WINE_HIDE_AMD_GPU'], '1')
+        self.log.assert_not_called()
+        self.assertFalse(Path(self.env['STEAM_COMPAT_INSTALL_PATH']).exists())
+
+    def test_alice_setup_does_not_enable_zluda_with_unverified_core(self):
+        for installer_error in (None, OSError('installer fixture')):
+            with self.subTest(installer_error=installer_error):
+                self.env.update(SteamAppId='19680', PROTON_ENABLE_ZLUDA='1')
+                self.installer.side_effect = installer_error
+                session = SimpleNamespace(env=self.env)
+                policy.Session.prepare_zluda_title(session, ['proton', 'run', 'AliceMadnessReturns.exe'])
+                self.assertEqual(self.env['PROTON_ENABLE_ZLUDA'], '0')
+                self.assertNotIn('DXVK_NVAPI_DRIVER_VERSION', self.env)
+                self.assertNotIn('WINE_HIDE_AMD_GPU', self.env)
+                policy.select_root(self.env, self.tool.base_dir)
+                self.assertTrue(self.env['WINEDLLPATH'].startswith(str(Path(self.tool.base_dir) / 'files/lib/wine-cuda/stub')))
+                self.assertNotIn('ZLUDA_WINE_BACKEND_PATH', self.env)
+
+    def test_alice_disabled_and_installscript_launches_do_not_provision(self):
+        self.env['SteamAppId'] = '19680'
+        with mock.patch.object(policy, 'ensure_physx') as setup:
+            for enabled, executable in (('0', 'AliceMadnessReturns.exe'),
+                                        ('1', r'Z:\Steam\bin\IScriptEvaluator.exe')):
+                self.env['PROTON_ENABLE_ZLUDA'] = enabled
+                policy.Session.prepare_zluda_title(SimpleNamespace(env=self.env), ['proton', 'run', executable])
+                self.assertEqual(self.env['PROTON_ENABLE_ZLUDA'], '0')
+            setup.assert_not_called()
+
     def test_cached_hash_mismatch_skips_without_redownload_or_execution(self):
         self.cache.parent.mkdir(parents=True)
         self.cache.write_bytes(b'corrupt fixture')
@@ -444,7 +508,7 @@ class PhysX(unittest.TestCase):
         self.assertIn('continuing launch', self.log.call_args.args[0])
         self.assertIn('wineserver', self.log.call_args.args[0])
 
-    def test_only_the_five_enabled_game_policies_request_setup(self):
+    def test_only_enabled_game_policies_request_setup(self):
         with mock.patch.object(policy, 'ensure_physx') as setup:
             for appid in policy.ZLUDA_TITLES | {'other'}:
                 for enabled in ('0', '1'):
@@ -453,7 +517,7 @@ class PhysX(unittest.TestCase):
                         self.env.update(SteamAppId=appid, PROTON_ENABLE_ZLUDA=enabled)
                         policy.Session.prepare_zluda_title(SimpleNamespace(env=self.env), ['proton', verb, 'game.exe'])
                         self.assertEqual(setup.call_count, int(enabled == '1' and verb != 'runinprefix'
-                                         and appid in {'17410', '35140', '49520', '200260', '209000'}))
+                                         and appid in {'17410', '19680', '35140', '49520', '200260', '209000'}))
 
     def test_steam_installscript_evaluator_never_provisions_physx(self):
         with mock.patch.object(policy, 'ensure_physx') as setup:

@@ -1,0 +1,53 @@
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 911db79..6722bff 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -4186,6 +4186,48 @@ const struct vulkan_funcs *__wine_get_vulkan_driver( UINT version )
+     return &vulkan_funcs;
+ }
+ 
++/* Return borrowed host handles for an existing client device and its queue.
++ * The caller must supply trusted live Wine Vulkan handles, retain the owning
++ * objects for the duration of host use, and hold the owner's submission lock
++ * when submitting to the queue. This does not validate arbitrary addresses.
++ *
++ * Version 1 client words: instance, physical device, device, queue, family,
++ * index. Host words: instance, physical device, device, queue, loader GIPA.
++ * Returns 0 for success, 1 for an unknown ABI version, 2 for an unsupported
++ * device or inconsistent live tuple. */
++DECLSPEC_EXPORT INT __wine_get_vulkan_host_handles( UINT version, const UINT64 client[6], UINT64 host[5] )
++{
++    struct vulkan_instance *instance;
++    struct vulkan_physical_device *physical;
++    struct vulkan_device *device;
++    struct vulkan_queue *queue;
++
++    if (version != 1) return 1;
++    if (!client || !host || !p_vkGetInstanceProcAddr || !client[2]) return 2;
++
++    device = vulkan_device_from_handle( (VkDevice)(UINT_PTR)client[2] );
++    if (!device || device->client.handle != client[2] ||
++        !device->extensions.has_VK_KHR_external_memory_fd || !device->p_vkGetMemoryFdKHR)
++        return 2;
++
++    physical = device->physical_device;
++    instance = physical->instance;
++    if (physical->client.handle != client[1] || instance->client.handle != client[0]) return 2;
++
++    for (queue = device->queues; queue < device->queues + device->queue_count; queue++)
++        if (queue->client.handle == client[3] && !queue->info.flags &&
++            queue->info.queueFamilyIndex == client[4] && queue->info.queueIndex == client[5])
++            break;
++    if (queue == device->queues + device->queue_count) return 2;
++
++    host[0] = instance->host.handle;
++    host[1] = physical->host.handle;
++    host[2] = device->host.handle;
++    host[3] = queue->host.handle;
++    host[4] = (UINT_PTR)p_vkGetInstanceProcAddr;
++    return 0;
++}
++
+ /* unix side client-like instance wrapper to fit with the vulkan wrapping infrastructure */
+ struct instance_wrapper
+ {
