@@ -1,11 +1,45 @@
 diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
 --- a/dlls/ntdll/loader.c
 +++ b/dlls/ntdll/loader.c
-@@ -4119,11 +4119,51 @@
+@@ -4124,13 +4124,13 @@
+  */
+ void WINAPI RtlExitUserProcess( DWORD status )
+ {
++    DIAG_EXIT_CALLER( status );
+     RtlEnterCriticalSection( &loader_section );
+     RtlAcquirePebLock();
+     NtTerminateProcess( 0, status );
+     LdrShutdownProcess();
+     for (;;) NtTerminateProcess( GetCurrentProcess(), status );
  }
+-
+ /******************************************************************
+  *		LdrShutdownThread (NTDLL.@)
+  *
+diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -199,4 +199,12 @@
  
+ #endif
  
++/* Diagnostic only: log the caller of a 32-bit process exit (signal_i386.c). */
 +#ifdef __i386__
++extern void diag_exit_caller( DWORD status, void *ret, DWORD *frame );
++#define DIAG_EXIT_CALLER(status) diag_exit_caller( status, __builtin_return_address(0), __builtin_frame_address(0) )
++#else
++#define DIAG_EXIT_CALLER(status) do { } while (0)
++#endif
++
+ #endif
+diff --git a/dlls/ntdll/signal_i386.c b/dlls/ntdll/signal_i386.c
+--- a/dlls/ntdll/signal_i386.c
++++ b/dlls/ntdll/signal_i386.c
+@@ -686,4 +686,40 @@
+                    __ASM_CFI(".cfi_same_value %ebp\n\t")
+                   "ret $20" )            /* (*4) */
+ 
++
 +/* Diagnostic only: is this 32-bit range committed and readable? */
 +static BOOL diag_readable( const void *ptr, SIZE_T size )
 +{
@@ -19,7 +53,7 @@ diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
 +}
 +
 +/* Diagnostic only: log who exits the process, with frame and stack words for module mapping. */
-+static void __attribute__((noinline)) diag_exit_caller( DWORD status, void *ret, DWORD *frame )
++void diag_exit_caller( DWORD status, void *ret, DWORD *frame )
 +{
 +    DWORD chain[8] = {0}, words[16] = {0};
 +    DWORD *fp = frame, *stack = frame;
@@ -40,19 +74,8 @@ diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
 +         words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7],
 +         words[8], words[9], words[10], words[11], words[12], words[13], words[14], words[15] );
 +}
-+#endif
 +
- /******************************************************************
-  *		RtlExitUserProcess (NTDLL.@)
-  */
- void WINAPI RtlExitUserProcess( DWORD status )
- {
-+#ifdef __i386__
-+    diag_exit_caller( status, __builtin_return_address(0), __builtin_frame_address(0) );
-+#endif
-     RtlEnterCriticalSection( &loader_section );
-     RtlAcquirePebLock();
-     NtTerminateProcess( 0, status );
+ #endif  /* __i386__ */
 diff --git a/dlls/wow64/process.c b/dlls/wow64/process.c
 --- a/dlls/wow64/process.c
 +++ b/dlls/wow64/process.c

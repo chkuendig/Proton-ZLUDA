@@ -101,7 +101,8 @@ jobs:
         run: |
           set -euo pipefail
           grep -q 'Only the i386 Unix backend maintains this debug register cache' /work/build/src-wine/dlls/ntdll/signal_i386.c
-          grep -q 'exit diag status' /work/build/src-wine/dlls/ntdll/loader.c
+          grep -q 'exit diag status' /work/build/src-wine/dlls/ntdll/signal_i386.c
+          grep -q 'DIAG_EXIT_CALLER( status );' /work/build/src-wine/dlls/ntdll/loader.c
           grep -q 'exit diag handle' /work/build/src-wine/dlls/wow64/process.c
           diff <(sort -k2 /work/output/DIST-fixed.sha256) <(sort -k2 /work/output/DIST-diagnostic.sha256) > /work/output/DIST-CHANGES.diff || true
           cat /work/output/DIST-CHANGES.diff
