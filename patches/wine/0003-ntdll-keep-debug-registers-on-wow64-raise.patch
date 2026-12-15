@@ -1,0 +1,39 @@
+diff --git a/dlls/ntdll/signal_i386.c b/dlls/ntdll/signal_i386.c
+--- a/dlls/ntdll/signal_i386.c
++++ b/dlls/ntdll/signal_i386.c
+@@ -55,6 +55,8 @@
+ C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct x86_thread_data, gs ) == 0x1d8 );
+ C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct x86_thread_data, exit_frame ) == 0x1f4 );
+ 
++extern SYSTEM_DLL_INIT_BLOCK LdrSystemDllInitBlock;
++
+ static inline struct x86_thread_data *x86_thread_data(void)
+ {
+     return (struct x86_thread_data *)&NtCurrentTeb()->GdiTebBatch;
+@@ -391,13 +393,19 @@
+     save_fpu( context );
+     save_fpux( context );
+     /* FIXME: xstate */
+-    context->Dr0 = x86_thread_data()->dr0;
+-    context->Dr1 = x86_thread_data()->dr1;
+-    context->Dr2 = x86_thread_data()->dr2;
+-    context->Dr3 = x86_thread_data()->dr3;
+-    context->Dr6 = x86_thread_data()->dr6;
+-    context->Dr7 = x86_thread_data()->dr7;
+-    context->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
++    /* Only the i386 Unix backend maintains this debug register cache. In new
++     * WoW64 mode the registers are left out, as on Windows, so raising keeps
++     * the thread's current hardware breakpoints. */
++    if (!LdrSystemDllInitBlock.ntdll_handle)
++    {
++        context->Dr0 = x86_thread_data()->dr0;
++        context->Dr1 = x86_thread_data()->dr1;
++        context->Dr2 = x86_thread_data()->dr2;
++        context->Dr3 = x86_thread_data()->dr3;
++        context->Dr6 = x86_thread_data()->dr6;
++        context->Dr7 = x86_thread_data()->dr7;
++        context->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
++    }
+ 
+     RtlRaiseStatus( NtRaiseException( rec, context, TRUE ));
+ }
