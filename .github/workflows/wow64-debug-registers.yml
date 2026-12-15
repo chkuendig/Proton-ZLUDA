@@ -1,0 +1,133 @@
+name: Build wow64.dll with debug registers kept across raised exceptions
+on:
+  push:
+    branches: [ci/wow64-debug-registers-20261215]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: wow64-debug-registers-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  wow64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      SDK: registry.gitlab.steamos.cloud/proton/steamrt4/sdk/x86_64@sha256:97526b794ce1a9bed5f891084462260b3a02399569f7438a3a57b5a253001db9
+      GIT_LFS_SKIP_SMUDGE: '1'
+      PATCH: patches/wine/0003-wow64-keep-debug-registers-on-raise.patch
+    steps:
+      - name: Allow room for the SteamRT SDK and Wine objects
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache /usr/local/share/boost
+          docker image prune --all --force
+          sudo install -d -o "$USER" /work /work/build /work/output /work/ccache /work/held
+          df -h / /work
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the Wine build dependencies
+        run: |
+          git submodule update --init --recursive --depth=1 --filter=blob:none --jobs=3 -- \
+            wine gst-orc gstreamer graphene ffmpeg openfst kaldi vosk-api piper vkd3d \
+            Vulkan-Headers SPIRV-Headers OpenXR-SDK openvr
+          test "$(git ls-tree HEAD wine | awk '{print $3}')" = e60892cc2398b0a83c332a2078c7b85e47bdb42b
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: piper-cache
+        with:
+          path: /work/piper-downloads
+          key: piper-downloads-v1-${{ hashFiles('.github/piper-downloads.json') }}
+      - name: Verify Piper ExternalProject archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/piper-downloads.py prepare /work/piper-downloads piper
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /work/ccache
+          key: wow64-debug-registers-v1-${{ github.sha }}
+          restore-keys: |
+            wow64-debug-registers-v1-
+            wine-payload-v1-
+            zluda-make-v1-
+      - name: Hold back the wow64 patch for the stock build
+        run: mv "$PATCH" /work/held/
+      - name: Build Wine and the reproducer (stock wow64.dll)
+        run: |
+          set -euo pipefail
+          docker pull "$SDK"
+          docker run --rm --cpus=3 --memory=10g \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v /work:/work \
+            -w /work/build -e CCACHE_DIR=/work/ccache "$SDK" bash -euo pipefail -c '
+              git config --global --add safe.directory "*"
+              ccache --max-size=4G
+              make -f "$1/Makefile.in" SRCDIR="$1" CONTAINER=1 BUILD_NAME=Proton-ZLUDA INTERNAL_TOOL_NAME=Proton-ZLUDA \
+                SOURCE_DATE_EPOCH=1791559305 BASE_SOURCE_DATE_EPOCH=1791559305 -j3 wine
+              mkdir -p /work/output/repro
+              i686-w64-mingw32-gcc -O1 -Wall -Werror -Wl,--no-insert-timestamp \
+                -o /work/output/repro/wow64-dr-repro.exe "$1/tests/zluda/wow64-debug-registers/repro.c"
+            ' bash "$GITHUB_WORKSPACE" 2>&1 | tee /work/output/BUILD-stock.log
+          sudo chown -R "$(id -u):$(id -g)" /work/build /work/ccache /work/output
+          (cd /work/build/dist && find . -type f -print0 | sort -z | xargs -0 sha256sum) > /work/output/DIST-stock.sha256
+          install -D /work/build/dist/files/lib/wine/x86_64-windows/wow64.dll /work/output/stock/wow64.dll
+      - name: Rebuild with the wow64 patch
+        run: |
+          set -euo pipefail
+          mv "/work/held/$(basename "$PATCH")" "$PATCH"
+          touch "$PATCH"
+          docker run --rm --cpus=3 --memory=10g \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v /work:/work \
+            -w /work/build -e CCACHE_DIR=/work/ccache "$SDK" bash -euo pipefail -c '
+              git config --global --add safe.directory "*"
+              make -f "$1/Makefile.in" SRCDIR="$1" CONTAINER=1 BUILD_NAME=Proton-ZLUDA INTERNAL_TOOL_NAME=Proton-ZLUDA \
+                SOURCE_DATE_EPOCH=1791559305 BASE_SOURCE_DATE_EPOCH=1791559305 -j3 wine
+            ' bash "$GITHUB_WORKSPACE" 2>&1 | tee /work/output/BUILD-patched.log
+          sudo chown -R "$(id -u):$(id -g)" /work/build /work/ccache /work/output
+          (cd /work/build/dist && find . -type f -print0 | sort -z | xargs -0 sha256sum) > /work/output/DIST-patched.sha256
+          install -D /work/build/dist/files/lib/wine/x86_64-windows/wow64.dll /work/output/patched/wow64.dll
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: always()
+        with:
+          path: /work/ccache
+          key: wow64-debug-registers-v1-${{ github.sha }}
+      - name: Check that only wow64.dll changed
+        run: |
+          set -euo pipefail
+          grep -q 'only the' /work/build/src-wine/dlls/wow64/syscall.c
+          diff <(sort -k2 /work/output/DIST-stock.sha256) <(sort -k2 /work/output/DIST-patched.sha256) > /work/output/DIST-CHANGES.diff || true
+          cat /work/output/DIST-CHANGES.diff
+          changed=$(grep '^>' /work/output/DIST-CHANGES.diff | awk '{print $3}' | sort -u)
+          test "$changed" = "./files/lib/wine/x86_64-windows/wow64.dll"
+          (cd /work/output && sha256sum stock/wow64.dll patched/wow64.dll repro/wow64-dr-repro.exe) | tee /work/output/SHA256SUMS
+      - name: Run the reproducer under the built Wine (informational)
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          run() {  # name, dll, extra env
+            install -D "$2" /work/build/dist/files/lib/wine/x86_64-windows/wow64.dll
+            docker run --rm --cpus=3 --memory=6g --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
+              -v /work:/work -w /work "$SDK" bash -uo pipefail -c '
+                export WINEPREFIX=/work/pfx-$1 WINEDEBUG=-all $3
+                timeout 300 xvfb-run -a /work/build/dist/files/bin/wine /work/output/repro/wow64-dr-repro.exe
+                echo "exit=$?"
+                /work/build/dist/files/bin/wineserver -k || true
+              ' bash "$1" "$2" "$3" 2>&1 | tee "/work/output/repro/RUN-$1.log"
+          }
+          run classic-stock /work/output/stock/wow64.dll ""
+          run wow64-stock /work/output/stock/wow64.dll "WINEARCH=wow64"
+          run wow64-patched /work/output/patched/wow64.dll "WINEARCH=wow64"
+          grep -H -e 'wow64 process' -e RESULT -e exit= /work/output/repro/RUN-*.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: wow64-debug-registers
+          path: |
+            /work/output/stock/wow64.dll
+            /work/output/patched/wow64.dll
+            /work/output/repro/
+            /work/output/SHA256SUMS
+            /work/output/DIST-*.sha256
+            /work/output/DIST-CHANGES.diff
+            /work/output/BUILD-*.log
+          if-no-files-found: warn
+          retention-days: 14
