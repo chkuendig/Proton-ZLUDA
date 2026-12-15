@@ -1,34 +1,29 @@
 diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
 --- a/dlls/ntdll/loader.c
 +++ b/dlls/ntdll/loader.c
-@@ -4124,13 +4124,13 @@
+@@ -4123,7 +4123,7 @@
+  *		RtlExitUserProcess (NTDLL.@)
   */
  void WINAPI RtlExitUserProcess( DWORD status )
- {
-+    DIAG_EXIT_CALLER( status );
+-{
++{   DIAG_EXIT_CALLER( status );
      RtlEnterCriticalSection( &loader_section );
      RtlAcquirePebLock();
      NtTerminateProcess( 0, status );
-     LdrShutdownProcess();
-     for (;;) NtTerminateProcess( GetCurrentProcess(), status );
- }
--
- /******************************************************************
-  *		LdrShutdownThread (NTDLL.@)
-  *
 diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
 --- a/dlls/ntdll/ntdll_misc.h
 +++ b/dlls/ntdll/ntdll_misc.h
-@@ -199,4 +199,12 @@
+@@ -199,4 +199,13 @@
  
  #endif
  
-+/* Diagnostic only: log the caller of a 32-bit process exit (signal_i386.c). */
++/* Diagnostic only: log the caller of a 32-bit process exit (signal_i386.c). The call site in
++ * loader.c shares an existing line so that no other architecture's line tables move. */
 +#ifdef __i386__
 +extern void diag_exit_caller( DWORD status, void *ret, DWORD *frame );
 +#define DIAG_EXIT_CALLER(status) diag_exit_caller( status, __builtin_return_address(0), __builtin_frame_address(0) )
 +#else
-+#define DIAG_EXIT_CALLER(status) do { } while (0)
++#define DIAG_EXIT_CALLER(status)
 +#endif
 +
  #endif
