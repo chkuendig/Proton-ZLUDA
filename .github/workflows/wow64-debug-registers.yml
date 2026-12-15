@@ -105,9 +105,11 @@ jobs:
           set -uo pipefail
           run() {  # name, dll, extra env
             install -D "$2" /work/build/dist/files/lib/wine/x86_64-windows/wow64.dll
+            mkdir -p /work/wine-home
             docker run --rm --cpus=3 --memory=6g --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
-              -v /work:/work -w /work "$SDK" bash -uo pipefail -c '
-                export WINEPREFIX=/work/pfx-$1 WINEDEBUG=-all $3
+              --user "$(id -u):$(id -g)" -e HOME=/work/wine-home \
+              -v /work:/work -w /work/wine-home "$SDK" bash -uo pipefail -c '
+                export WINEPREFIX=/work/wine-home/pfx-$1 WINEDEBUG=-all $3
                 timeout 300 xvfb-run -a /work/build/dist/files/bin/wine /work/output/repro/wow64-dr-repro.exe
                 echo "exit=$?"
                 /work/build/dist/files/bin/wineserver -k || true
