@@ -50,6 +50,7 @@ static raise_fn pNtRaiseException;
 static CONTEXT *ro_page;
 static int setup_failed;
 static volatile LONG direct_active;
+static const char * volatile stage = "start";
 static void direct_resume(void);
 
 static void record_delivered( const CONTEXT *ctx )
@@ -98,14 +99,12 @@ static LONG CALLBACK vectored_handler( EXCEPTION_POINTERS *ptrs )
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-static volatile const char *stage = "start";
-
 static LONG CALLBACK unhandled_filter( EXCEPTION_POINTERS *ptrs )
 {
     EXCEPTION_RECORD *rec = ptrs->ExceptionRecord;
 
     printf( "UNHANDLED %08lx at %p (stage %s, image %p) params %08lx %08lx, Eip=%08lx Esp=%08lx\n",
-            rec->ExceptionCode, rec->ExceptionAddress, (const char *)stage, GetModuleHandleA( NULL ),
+            rec->ExceptionCode, rec->ExceptionAddress, stage, GetModuleHandleA( NULL ),
             rec->NumberParameters > 0 ? (DWORD)rec->ExceptionInformation[0] : 0,
             rec->NumberParameters > 1 ? (DWORD)rec->ExceptionInformation[1] : 0,
             ptrs->ContextRecord->Eip, ptrs->ContextRecord->Esp );
