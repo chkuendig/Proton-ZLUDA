@@ -1,20 +1,65 @@
-/* A 32-bit thread arms a hardware write watchpoint through an exception
- * context, as The Bureau's start-up code does, then raises two ordinary
- * software exceptions (thread naming and an application code). PASS needs the
- * watchpoint to stay armed (read back and actually firing) after both raises.
+/* Checks that 32-bit code keeps its hardware breakpoints across exceptions it
+ * raises, and that explicit debug register input to NtRaiseException still
+ * applies.
+ *
+ * A worker thread runs each case on its own. It arms Dr0 as a 4-byte write
+ * watch on watch_a (int3 to a vectored handler, as The Bureau does, or
+ * SetThreadContext), and checks the arming: the main thread suspends the
+ * worker and reads its debug registers, and a write to watch_a must trap
+ * with DR6.B0. Then it runs the case's action and checks the result the same
+ * way: the context delivered to the handler, the suspended-thread read, and
+ * whether writes to watch_a and watch_b trap. Finally it disarms and checks
+ * that neither address traps any more.
+ *
+ * The expected results are those of Windows. A debugger-attached case is not
+ * covered.
+ *
  * Exit code 0 = PASS, 1 = FAIL, 2 = setup failure. */
 #include <windows.h>
 #include <stdio.h>
+#include <string.h>
 
-#define APP_EXCEPTION 0xE0B0DE01
+#define CASE_EXCEPTION 0xE0B0DE01
 #define NAME_EXCEPTION 0x406D1388
+#define WX86_SINGLE_STEP 0x4000001E
+#define WX86_BREAKPOINT 0x4000001F
+#define UNWINDING_FLAGS 0x6 /* EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND */
+#define WATCH_DR7 (0x1 | (0x1 << 16) | (0x3 << 18)) /* L0, write, 4 bytes */
+#define POISON_DR7 0x55
+#define POISON_DR6 0xdeadbee0
 
-static volatile LONG watched;
-static volatile LONG hits;
-static volatile DWORD raise_seen_dr7[2];
-static volatile LONG raise_index;
+typedef NTSTATUS (NTAPI *raise_fn)( EXCEPTION_RECORD *, CONTEXT *, BOOLEAN );
 
-static LONG CALLBACK handler( EXCEPTION_POINTERS *ptrs )
+enum outcome { KEEP_A, REPLACE_B, CLEARED };
+enum arming { ARM_INT3, ARM_SET_CONTEXT };
+enum direct_kind { DIRECT_REPLACE, DIRECT_CLEAR, DIRECT_NO_FLAG, DIRECT_RO_REPLACE, DIRECT_RO_NO_FLAG };
+
+struct dr_state { BOOL ok; DWORD dr0, dr7; };
+struct traps { LONG b0, other; };
+
+static volatile LONG watch_a __attribute__((aligned(64)));
+static volatile LONG watch_b __attribute__((aligned(64)));
+
+static volatile LONG arm_a;
+static volatile LONG b0_traps, other_traps;
+static struct { LONG seen; DWORD flags, dr0, dr6, dr7; } delivered;
+
+static HANDLE request_event, done_event, worker;
+static struct dr_state observed;
+static raise_fn pNtRaiseException;
+static CONTEXT *ro_page;
+static int setup_failed;
+
+static void record_delivered( const CONTEXT *ctx )
+{
+    delivered.seen++;
+    delivered.flags = ctx->ContextFlags;
+    delivered.dr0 = ctx->Dr0;
+    delivered.dr6 = ctx->Dr6;
+    delivered.dr7 = ctx->Dr7;
+}
+
+static LONG CALLBACK vectored_handler( EXCEPTION_POINTERS *ptrs )
 {
     EXCEPTION_RECORD *rec = ptrs->ExceptionRecord;
     CONTEXT *ctx = ptrs->ContextRecord;
@@ -22,70 +67,337 @@ static LONG CALLBACK handler( EXCEPTION_POINTERS *ptrs )
     switch (rec->ExceptionCode)
     {
     case EXCEPTION_BREAKPOINT:
-        /* Arm Dr0 as a 4-byte write watchpoint on 'watched'. */
+    case WX86_BREAKPOINT:
         ctx->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
-        ctx->Dr0 = (DWORD)&watched;
+        ctx->Dr0 = arm_a ? (DWORD)&watch_a : 0;
+        ctx->Dr1 = ctx->Dr2 = ctx->Dr3 = 0;
         ctx->Dr6 = 0;
-        ctx->Dr7 = 0x1 | (0x1 << 16) | (0x3 << 18);
+        ctx->Dr7 = arm_a ? WATCH_DR7 : 0;
         ctx->Eip = (DWORD)rec->ExceptionAddress + 1;
         return EXCEPTION_CONTINUE_EXECUTION;
     case EXCEPTION_SINGLE_STEP:
-        InterlockedIncrement( &hits );
+    case WX86_SINGLE_STEP:
+        if ((ctx->Dr6 & 0xf) == 1) b0_traps++;
+        else other_traps++;
+        ctx->Dr6 = 0;
         return EXCEPTION_CONTINUE_EXECUTION;
-    case NAME_EXCEPTION:
-    case APP_EXCEPTION:
-        if (raise_index < 2) raise_seen_dr7[raise_index++] = ctx->Dr7;
+    case CASE_EXCEPTION:
+        record_delivered( ctx );
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-static BOOL read_dr( DWORD *dr0, DWORD *dr7 )
+/* The main thread reads the worker's debug registers while it is suspended. */
+static struct dr_state observe(void)
 {
-    CONTEXT ctx = { 0 };
-
-    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-    if (!GetThreadContext( GetCurrentThread(), &ctx )) return FALSE;
-    *dr0 = ctx.Dr0;
-    *dr7 = ctx.Dr7;
-    return TRUE;
+    SetEvent( request_event );
+    WaitForSingleObject( done_event, INFINITE );
+    return observed;
 }
 
-static BOOL check( const char *step, LONG expected_hits )
+static void observer_loop(void)
 {
-    DWORD dr0 = 0, dr7 = 0;
-    BOOL armed, fired;
+    HANDLE handles[2] = { request_event, worker };
+    CONTEXT ctx;
 
-    InterlockedExchange( &watched, watched + 1 );
-    armed = read_dr( &dr0, &dr7 ) && dr0 == (DWORD)&watched && (dr7 & 1);
-    fired = hits == expected_hits;
-    printf( "%s: Dr0=%08lx Dr7=%08lx hits=%ld (expected %ld) -> %s\n", step, dr0, dr7,
-            hits, expected_hits, armed && fired ? "ok" : "LOST" );
-    return armed && fired;
+    while (WaitForMultipleObjects( 2, handles, FALSE, INFINITE ) == WAIT_OBJECT_0)
+    {
+        memset( &ctx, 0, sizeof(ctx) );
+        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        observed.ok = SuspendThread( worker ) != (DWORD)-1;
+        observed.ok = GetThreadContext( worker, &ctx ) && observed.ok;
+        ResumeThread( worker );
+        observed.dr0 = ctx.Dr0;
+        observed.dr7 = ctx.Dr7;
+        SetEvent( done_event );
+    }
+}
+
+static struct traps write_and_count( volatile LONG *target )
+{
+    struct traps t;
+
+    b0_traps = other_traps = 0;
+    *target = *target + 1;
+    t.b0 = b0_traps;
+    t.other = other_traps;
+    return t;
+}
+
+static void arm_with_int3( LONG armed )
+{
+    arm_a = armed;
+    __asm__ volatile ( "int3" ::: "memory" );
+}
+
+static BOOL arm_with_set_context(void)
+{
+    CONTEXT ctx;
+
+    memset( &ctx, 0, sizeof(ctx) );
+    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    ctx.Dr0 = (DWORD)&watch_a;
+    ctx.Dr7 = WATCH_DR7;
+    return SetThreadContext( GetCurrentThread(), &ctx );
+}
+
+static void act_app_raise( int unused )
+{
+    RaiseException( CASE_EXCEPTION, 0, 0, NULL );
+}
+
+/* A thread-naming raise caught by an SEH filter that unwinds and jumps to
+ * its handler block, as MSVC's __try/__except does. */
+struct seh_frame { struct seh_frame *prev; void *handler; };
+static void *naming_jump[5];
+
+static EXCEPTION_DISPOSITION __cdecl naming_handler( EXCEPTION_RECORD *rec, void *frame,
+                                                     CONTEXT *ctx, void *dispatch )
+{
+    if ((rec->ExceptionFlags & UNWINDING_FLAGS) || rec->ExceptionCode != NAME_EXCEPTION)
+        return ExceptionContinueSearch;
+    record_delivered( ctx );
+    RtlUnwind( frame, NULL, rec, NULL );
+    __builtin_longjmp( naming_jump, 1 );
+}
+
+static void __attribute__((noinline)) act_naming_raise( int unused )
+{
+    struct { DWORD type; const char *name; DWORD thread; DWORD flags; } info = { 0x1000, "repro", (DWORD)-1, 0 };
+    struct seh_frame frame;
+
+    __asm__ volatile ( "movl %%fs:0,%0" : "=r" (frame.prev) );
+    frame.handler = (void *)naming_handler;
+    if (!__builtin_setjmp( naming_jump ))
+    {
+        __asm__ volatile ( "movl %0,%%fs:0" :: "r" (&frame) : "memory" );
+        RaiseException( NAME_EXCEPTION, 0, sizeof(info) / sizeof(ULONG_PTR), (ULONG_PTR *)&info );
+        printf( "  thread-naming raise returned without the SEH handler\n" );
+    }
+    __asm__ volatile ( "movl %0,%%fs:0" :: "r" (frame.prev) : "memory" );
+}
+
+/* NtRaiseException with a caller-built context. The handler continues, which
+ * resumes right after RtlCaptureContext with resumed set. */
+static CONTEXT capture, raise_context;
+static EXCEPTION_RECORD direct_record;
+static volatile LONG resumed, direct_kind;
+
+static void __attribute__((noinline)) act_direct_raise( int kind )
+{
+    CONTEXT *ctx;
+    DWORD old;
+    NTSTATUS status;
+
+    direct_kind = kind;
+    resumed = 0;
+    RtlCaptureContext( &capture );
+    if (resumed)
+    {
+        if (direct_kind == DIRECT_RO_REPLACE || direct_kind == DIRECT_RO_NO_FLAG)
+            VirtualProtect( ro_page, 4096, PAGE_READWRITE, &old );
+        return;
+    }
+    resumed = 1;
+
+    ctx = (kind == DIRECT_RO_REPLACE || kind == DIRECT_RO_NO_FLAG) ? ro_page : &raise_context;
+    *ctx = capture;
+    ctx->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS;
+    switch (kind)
+    {
+    case DIRECT_REPLACE:
+    case DIRECT_RO_REPLACE:
+        ctx->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
+        ctx->Dr0 = (DWORD)&watch_b;
+        ctx->Dr1 = ctx->Dr2 = ctx->Dr3 = 0;
+        ctx->Dr6 = 0;
+        ctx->Dr7 = WATCH_DR7;
+        break;
+    case DIRECT_CLEAR:
+        ctx->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
+        ctx->Dr0 = ctx->Dr1 = ctx->Dr2 = ctx->Dr3 = 0;
+        ctx->Dr6 = ctx->Dr7 = 0;
+        break;
+    case DIRECT_NO_FLAG:
+    case DIRECT_RO_NO_FLAG:
+        ctx->Dr0 = ctx->Dr1 = ctx->Dr2 = ctx->Dr3 = (DWORD)&watch_b;
+        ctx->Dr6 = POISON_DR6;
+        ctx->Dr7 = POISON_DR7;
+        break;
+    }
+    if (ctx == ro_page) VirtualProtect( ro_page, 4096, PAGE_READONLY, &old );
+
+    memset( &direct_record, 0, sizeof(direct_record) );
+    direct_record.ExceptionCode = CASE_EXCEPTION;
+    direct_record.ExceptionAddress = (void *)capture.Eip;
+    status = pNtRaiseException( &direct_record, ctx, TRUE );
+    printf( "  NtRaiseException returned %08lx\n", status );
+    if (ctx == ro_page) VirtualProtect( ro_page, 4096, PAGE_READWRITE, &old );
+}
+
+struct test_case
+{
+    const char *name;
+    enum arming arming;
+    void (*action)( int );
+    int arg;
+    enum outcome expect;
+};
+
+static const struct test_case cases[] =
+{
+    { "app raise", ARM_INT3, act_app_raise, 0, KEEP_A },
+    { "app raise after SetThreadContext arming", ARM_SET_CONTEXT, act_app_raise, 0, KEEP_A },
+    { "thread naming, SEH filter and unwind", ARM_INT3, act_naming_raise, 0, KEEP_A },
+    { "NtRaiseException replacing Dr0", ARM_INT3, act_direct_raise, DIRECT_REPLACE, REPLACE_B },
+    { "NtRaiseException clearing", ARM_INT3, act_direct_raise, DIRECT_CLEAR, CLEARED },
+    { "NtRaiseException without debug flag, poisoned", ARM_INT3, act_direct_raise, DIRECT_NO_FLAG, KEEP_A },
+    { "NtRaiseException read-only, replacing Dr0", ARM_INT3, act_direct_raise, DIRECT_RO_REPLACE, REPLACE_B },
+    { "NtRaiseException read-only, without debug flag", ARM_INT3, act_direct_raise, DIRECT_RO_NO_FLAG, KEEP_A },
+};
+
+static BOOL state_matches( enum outcome expect, DWORD dr0, DWORD dr7 )
+{
+    switch (expect)
+    {
+    case KEEP_A: return dr0 == (DWORD)&watch_a && (dr7 & 0xff) == 1;
+    case REPLACE_B: return dr0 == (DWORD)&watch_b && (dr7 & 0xff) == 1;
+    case CLEARED: return (dr7 & 0xff) == 0;
+    }
+    return FALSE;
+}
+
+static BOOL traps_match( enum outcome expect, struct traps a, struct traps b )
+{
+    if (a.other || b.other) return FALSE;
+    return a.b0 == (expect == KEEP_A) && b.b0 == (expect == REPLACE_B);
+}
+
+/* Returns 1 on PASS, 0 on FAIL, -1 on setup failure. */
+static int run_case( const struct test_case *c )
+{
+    struct dr_state before, after, disarmed;
+    struct traps arm_trap, a, b, da, db;
+    BOOL delivered_ok, state_ok, trap_ok;
+    const char *delivered_note;
+
+    printf( "CASE %s\n", c->name );
+    if (c->arming == ARM_SET_CONTEXT)
+    {
+        if (!arm_with_set_context()) printf( "  SetThreadContext failed: %lu\n", GetLastError() );
+    }
+    else arm_with_int3( TRUE );
+    before = observe();
+    arm_trap = write_and_count( &watch_a );
+    printf( "  armed: read %s Dr0=%08lx Dr7=%08lx, watch_a traps b0=%ld other=%ld\n",
+            before.ok ? "ok" : "FAILED", before.dr0, before.dr7, arm_trap.b0, arm_trap.other );
+    if (!before.ok || !state_matches( KEEP_A, before.dr0, before.dr7 ) || arm_trap.b0 != 1 || arm_trap.other)
+    {
+        printf( "  SETUP-FAIL: arming not verified\n" );
+        return -1;
+    }
+
+    memset( &delivered, 0, sizeof(delivered) );
+    c->action( c->arg );
+    after = observe();
+    a = write_and_count( &watch_a );
+    b = write_and_count( &watch_b );
+
+    if (delivered.seen != 1)
+    {
+        delivered_ok = FALSE;
+        delivered_note = "not seen once";
+    }
+    else if (!(delivered.flags & CONTEXT_DEBUG_REGISTERS & ~CONTEXT_i386))
+    {
+        delivered_ok = TRUE;
+        delivered_note = "no debug group";
+    }
+    else
+    {
+        delivered_ok = state_matches( c->expect, delivered.dr0, delivered.dr7 );
+        delivered_note = delivered_ok ? "matches" : "WRONG";
+    }
+    state_ok = after.ok && state_matches( c->expect, after.dr0, after.dr7 );
+    trap_ok = traps_match( c->expect, a, b );
+    printf( "  delivered: flags=%08lx Dr0=%08lx Dr6=%08lx Dr7=%08lx (%s)\n",
+            delivered.flags, delivered.dr0, delivered.dr6, delivered.dr7, delivered_note );
+    printf( "  after: read %s Dr0=%08lx Dr7=%08lx (%s), traps watch_a b0=%ld other=%ld, watch_b b0=%ld other=%ld (%s)\n",
+            after.ok ? "ok" : "FAILED", after.dr0, after.dr7, state_ok ? "matches" : "WRONG",
+            a.b0, a.other, b.b0, b.other, trap_ok ? "matches" : "WRONG" );
+
+    arm_with_int3( FALSE );
+    disarmed = observe();
+    da = write_and_count( &watch_a );
+    db = write_and_count( &watch_b );
+    if (!disarmed.ok || (disarmed.dr7 & 0xff) || da.b0 || da.other || db.b0 || db.other)
+    {
+        printf( "  SETUP-FAIL: disarming not verified (Dr7=%08lx)\n", disarmed.dr7 );
+        return -1;
+    }
+
+    printf( "  -> %s\n", delivered_ok && state_ok && trap_ok ? "ok" : "FAIL" );
+    return delivered_ok && state_ok && trap_ok;
+}
+
+static DWORD WINAPI worker_main( void *arg )
+{
+    int *failures = arg;
+    unsigned int i;
+    int r;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        r = run_case( &cases[i] );
+        if (r < 0)
+        {
+            setup_failed = 1;
+            break;
+        }
+        if (!r) (*failures)++;
+    }
+    return 0;
 }
 
 int main( void )
 {
-    struct { DWORD type; const char *name; DWORD thread; DWORD flags; } info = { 0x1000, "repro", (DWORD)-1, 0 };
-    BOOL wow64 = FALSE, ok;
+    const char *(CDECL *wine_get_version)(void);
+    HMODULE ntdll = GetModuleHandleA( "ntdll.dll" );
+    BOOL wow64 = FALSE;
+    int failures = 0;
 
+    setvbuf( stdout, NULL, _IONBF, 0 );
     IsWow64Process( GetCurrentProcess(), &wow64 );
-    printf( "wow64 process: %d\n", wow64 );
-    if (!AddVectoredExceptionHandler( 1, handler )) return 2;
+    wine_get_version = (void *)GetProcAddress( ntdll, "wine_get_version" );
+    printf( "wow64 process: %d, wine: %s\n", wow64, wine_get_version ? wine_get_version() : "no" );
+    printf( "debugger case: not covered\n" );
 
-    __asm__ volatile ( "int3" );
-    if (!check( "armed", 1 ))
+    pNtRaiseException = (raise_fn)GetProcAddress( ntdll, "NtRaiseException" );
+    ro_page = VirtualAlloc( NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE );
+    request_event = CreateEventA( NULL, FALSE, FALSE, NULL );
+    done_event = CreateEventA( NULL, FALSE, FALSE, NULL );
+    if (!pNtRaiseException || !ro_page || !request_event || !done_event
+            || !AddVectoredExceptionHandler( 1, vectored_handler ))
     {
-        printf( "RESULT: SETUP-FAIL (watchpoint never armed)\n" );
+        printf( "RESULT: SETUP-FAIL\n" );
         return 2;
     }
+    worker = CreateThread( NULL, 0, worker_main, &failures, 0, NULL );
+    if (!worker)
+    {
+        printf( "RESULT: SETUP-FAIL\n" );
+        return 2;
+    }
+    observer_loop();
+    WaitForSingleObject( worker, INFINITE );
 
-    RaiseException( NAME_EXCEPTION, 0, sizeof(info) / sizeof(ULONG_PTR), (ULONG_PTR *)&info );
-    ok = check( "after thread-naming raise", 2 );
-    RaiseException( APP_EXCEPTION, 0, 0, NULL );
-    ok = check( "after application raise", 3 ) && ok;
-
-    printf( "raise contexts reported Dr7=%08lx, %08lx\n", raise_seen_dr7[0], raise_seen_dr7[1] );
-    printf( "RESULT: %s\n", ok ? "PASS" : "FAIL" );
-    return ok ? 0 : 1;
+    if (setup_failed)
+    {
+        printf( "RESULT: SETUP-FAIL\n" );
+        return 2;
+    }
+    printf( "RESULT: %s (%d of %u cases failed)\n", failures ? "FAIL" : "PASS", failures,
+            (unsigned int)(sizeof(cases) / sizeof(cases[0])) );
+    return failures ? 1 : 0;
 }
