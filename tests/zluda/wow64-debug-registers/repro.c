@@ -87,6 +87,7 @@ static LONG CALLBACK vectored_handler( EXCEPTION_POINTERS *ptrs )
         record_delivered( ctx );
         if (direct_active)
         {
+            stage = "direct handler";
             /* Continue in a thunk that jumps back into act_direct_raise. */
             direct_active = 0;
             ctx->Eip = (DWORD)direct_resume;
@@ -95,6 +96,21 @@ static LONG CALLBACK vectored_handler( EXCEPTION_POINTERS *ptrs )
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static volatile const char *stage = "start";
+
+static LONG CALLBACK unhandled_filter( EXCEPTION_POINTERS *ptrs )
+{
+    EXCEPTION_RECORD *rec = ptrs->ExceptionRecord;
+
+    printf( "UNHANDLED %08lx at %p (stage %s, image %p) params %08lx %08lx, Eip=%08lx Esp=%08lx\n",
+            rec->ExceptionCode, rec->ExceptionAddress, (const char *)stage, GetModuleHandleA( NULL ),
+            rec->NumberParameters > 0 ? (DWORD)rec->ExceptionInformation[0] : 0,
+            rec->NumberParameters > 1 ? (DWORD)rec->ExceptionInformation[1] : 0,
+            ptrs->ContextRecord->Eip, ptrs->ContextRecord->Esp );
+    printf( "RESULT: SETUP-FAIL\n" );
+    ExitProcess( 2 );
 }
 
 /* The main thread reads the worker's debug registers while it is suspended. */
@@ -195,6 +211,7 @@ static void *direct_jump[5];
 
 static void direct_resume(void)
 {
+    stage = "direct resume";
     __builtin_longjmp( direct_jump, 1 );
 }
 
@@ -206,13 +223,16 @@ static void __attribute__((noinline)) act_direct_raise( int kind )
     NTSTATUS status;
 
     read_only = kind == DIRECT_RO_REPLACE || kind == DIRECT_RO_NO_FLAG;
+    stage = "direct setjmp";
     if (__builtin_setjmp( direct_jump ))
     {
+        stage = "direct back";
         if (read_only) VirtualProtect( ro_page, 4096, PAGE_READWRITE, &old );
         return;
     }
 
     RtlCaptureContext( &capture );
+    stage = "direct captured";
     ctx = read_only ? ro_page : &raise_context;
     *ctx = capture;
     ctx->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS;
@@ -244,6 +264,7 @@ static void __attribute__((noinline)) act_direct_raise( int kind )
     direct_record.ExceptionCode = CASE_EXCEPTION;
     direct_record.ExceptionAddress = (void *)capture.Eip;
     direct_active = 1;
+    stage = "direct raising";
     status = pNtRaiseException( &direct_record, ctx, TRUE );
     direct_active = 0;
     printf( "  NtRaiseException returned %08lx\n", status );
@@ -382,6 +403,7 @@ int main( void )
     int failures = 0;
 
     setvbuf( stdout, NULL, _IONBF, 0 );
+    SetUnhandledExceptionFilter( unhandled_filter );
     IsWow64Process( GetCurrentProcess(), &wow64 );
     wine_get_version = (void *)GetProcAddress( ntdll, "wine_get_version" );
     printf( "wow64 process: %d, wine: %s\n", wow64, wine_get_version ? wine_get_version() : "no" );
